@@ -13,9 +13,9 @@ use Throwable;
 /**
  * Send reminder emails for upcoming events.
  *
- * The state is stored per event and user in adm_event_reminder_sent. The service uses the
+ * The reminder state is stored in dat_reminder_sent on the event. The service uses the
  * Maintenance job **event-reminders** and the request_finished action, so it works with or without
- * a cron job.
+ * a cron job. Reminders run at most once per day and per organization.
  *
  * @copyright The Admidio Team
  * @see https://www.admidio.org/
@@ -23,6 +23,18 @@ use Throwable;
  */
 class EventReminderService
 {
+    public const SETTING = 'events_reminder_date';
+    public const LOCK_SETTING = 'events_reminder_lock';
+
+    /** Seconds after which a lock of a run that did not finish counts as abandoned. */
+    public const LOCK_TIMEOUT = 3600;
+
+    /** Seconds a failed or budget-limited run waits before it is repeated, except by the cron job. */
+    public const RETRY_DELAY = 900;
+
+    /** The mark of a lock that only makes a failed run wait. */
+    private const RETRY_MARK = 'retry';
+
     private const DEFAULT_TIME_BUDGET_SECONDS = 45;
     private const REQUEST_TIME_BUDGET_SECONDS = 10;
 
@@ -39,117 +51,189 @@ class EventReminderService
      * Send all reminders that are due for the current organization.
      *
      * @param bool $dryRun Only count the reminders, do not send mails and do not write state.
-     * @param int $timeBudgetSeconds Stop starting new work after this many seconds. Remaining
-     *                               reminders are due again on the next run.
+     * @param bool $ignoreRetryDelay Repeat a failed run at once instead of after RETRY_DELAY, as
+     *                               the maintenance job does. A run that is working is never joined.
+     * @param int $timeBudgetSeconds Stop claiming new events after this many seconds. The current
+     *                               event is completed; remaining events stay due for the next run.
      * @return string|null Summary message, or null if nothing is due.
-     * @throws Throwable If an unexpected error occurs outside a single event.
+     * @throws Throwable If the run as a whole fails.
      */
-    public function runIfDue(bool $dryRun = false, int $timeBudgetSeconds = self::DEFAULT_TIME_BUDGET_SECONDS): ?string
+    public function runIfDue(
+        bool $dryRun = false,
+        bool $ignoreRetryDelay = false,
+        int $timeBudgetSeconds = self::DEFAULT_TIME_BUDGET_SECONDS
+    ): ?string {
+        global $gSettingsManager;
+
+        if (!$gSettingsManager->getBool('system_notifications_enabled')
+            || $gSettingsManager->getInt('events_module_enabled') === 0) {
+            return null;
+        }
+
+        $today = DATE_NOW;
+        if (!$dryRun && !self::mayBeDue($today)) {
+            return null;
+        }
+
+        $lock = null;
+        if (!$dryRun) {
+            $lock = $this->lock($ignoreRetryDelay);
+            if ($lock === null) {
+                return null;
+            }
+        }
+
+        try {
+            $eventIds = $this->repository->getDueEventIds();
+            $startedAt = microtime(true);
+            $timeBudgetSeconds = max(0, $timeBudgetSeconds);
+            $budgetReached = false;
+            $sent = 0;
+            $failed = 0;
+            $processedEvents = 0;
+
+            foreach ($eventIds as $eventId) {
+                if ((microtime(true) - $startedAt) >= $timeBudgetSeconds) {
+                    $budgetReached = true;
+                    break;
+                }
+
+                try {
+                    $event = new Event($this->database, $eventId);
+                    if ($event->deadlineExceeded() || $event->participantLimitReached()) {
+                        continue;
+                    }
+
+                    $eventRoleId = (int) $event->getValue('dat_rol_id');
+                    if ($eventRoleId <= 0) {
+                        continue;
+                    }
+
+                    $authorizedRoleIds = (new RolesRights($this->database, 'event_participation', $eventId))->getRolesIds();
+                    $recipients = $this->repository->getRecipientUsers($eventRoleId, $authorizedRoleIds);
+                    if (count($recipients) === 0) {
+                        continue;
+                    }
+
+                    $processedEvents++;
+
+                    if ($dryRun) {
+                        foreach ($recipients as $recipient) {
+                            $dryRunMail = new SystemMail($this->database);
+                            if ($dryRunMail->addRecipientsByUser((string) $recipient['usr_uuid']) > 0) {
+                                $sent++;
+                            }
+                        }
+                        continue;
+                    }
+
+                    $claimedAt = DATETIME_NOW;
+                    if (!$this->repository->claimEvent($eventId, $claimedAt)) {
+                        continue;
+                    }
+
+                    $sentForEvent = 0;
+                    foreach ($recipients as $recipient) {
+                        $userId = (int) $recipient['usr_id'];
+
+                        try {
+                            if (!$this->sendReminder($event, $userId, (string) $recipient['usr_uuid'])) {
+                                $failed++;
+                                continue;
+                            }
+                            $sent++;
+                            $sentForEvent++;
+                        } catch (Throwable $exception) {
+                            $failed++;
+                            $this->logError(
+                                'Could not send event reminder for event ID ' . $eventId
+                                . ' to user ID ' . $userId . ': ' . $exception->getMessage()
+                            );
+                        }
+                    }
+
+                    // If no mail left the server, release the claim so a later run can retry the
+                    // event. A partially delivered event keeps its claim to avoid duplicate mails.
+                    if ($sentForEvent === 0) {
+                        $this->repository->releaseEvent($eventId, $claimedAt);
+                    }
+                } catch (Throwable $exception) {
+                    $failed++;
+                    $this->logError(
+                        'Error processing event reminder for event ID ' . $eventId . ': ' . $exception->getMessage()
+                    );
+                }
+            }
+
+            if (!$dryRun) {
+                if ($budgetReached || $failed > 0) {
+                    // Leave the day unfinished and let the request route or a later cron run retry.
+                    try {
+                        $this->replacePreference(
+                            self::LOCK_SETTING,
+                            $lock,
+                            self::lockValue(time() + self::RETRY_DELAY, self::RETRY_MARK)
+                        );
+                    } catch (Throwable) {
+                        // Without the delay the next request simply tries again.
+                    }
+                } else {
+                    $gSettingsManager->set(self::SETTING, $today);
+                }
+            }
+
+            if ($processedEvents === 0) {
+                return null;
+            }
+
+            $summary = ($dryRun ? 'Would send ' : 'Sent ') . $sent . ' reminder(s) for '
+                . $processedEvents . ' event(s).';
+            if ($failed > 0) {
+                $summary .= ' ' . $failed . ' failed.';
+            }
+            if ($budgetReached) {
+                $summary .= ' Time budget reached.';
+            }
+
+            return $summary;
+        } catch (Throwable $exception) {
+            if (!$dryRun && $lock !== null) {
+                try {
+                    $this->replacePreference(
+                        self::LOCK_SETTING,
+                        $lock,
+                        self::lockValue(time() + self::RETRY_DELAY, self::RETRY_MARK)
+                    );
+                } catch (Throwable) {
+                    // The next request will simply try again.
+                }
+            }
+            throw $exception;
+        } finally {
+            if (!$dryRun && $lock !== null) {
+                $this->unlock($lock);
+            }
+        }
+    }
+
+    /**
+     * Whether today may still be due, judged by the settings of this request alone - cheap enough
+     * for every request. The settings of a session may be cached; only a value that is today
+     * already is conclusive, so true does not mean that a run will do anything.
+     */
+    public static function mayBeDue(?string $today = null): bool
     {
         global $gSettingsManager;
 
-        if (!$gSettingsManager->getBool('system_notifications_enabled')) {
-            return null;
+        if (!$gSettingsManager->getBool('system_notifications_enabled')
+            || $gSettingsManager->getInt('events_module_enabled') === 0) {
+            return false;
         }
 
-        $eventIds = $this->repository->getDueEventIds();
-        if (count($eventIds) === 0) {
-            return null;
-        }
+        $today ??= DATE_NOW;
+        $cached = $gSettingsManager->has(self::SETTING) ? $gSettingsManager->getString(self::SETTING) : '';
 
-        $startedAt = microtime(true);
-        $timeBudgetSeconds = max(0, $timeBudgetSeconds);
-        $budgetReached = false;
-        $sent = 0;
-        $failed = 0;
-        $processedEvents = 0;
-
-        foreach ($eventIds as $eventId) {
-            if ((microtime(true) - $startedAt) >= $timeBudgetSeconds) {
-                $budgetReached = true;
-                break;
-            }
-
-            try {
-                $event = new Event($this->database, $eventId);
-                if ($event->deadlineExceeded() || $event->participantLimitReached()) {
-                    continue;
-                }
-
-                $eventRoleId = (int) $event->getValue('dat_rol_id');
-                if ($eventRoleId <= 0) {
-                    continue;
-                }
-
-                $authorizedRoleIds = (new RolesRights($this->database, 'event_participation', $eventId))->getRolesIds();
-                $recipients = $this->repository->getRecipientUsers($eventRoleId, $authorizedRoleIds);
-                if (count($recipients) === 0) {
-                    continue;
-                }
-
-                $processedEvents++;
-                foreach ($recipients as $recipient) {
-                    if ((microtime(true) - $startedAt) >= $timeBudgetSeconds) {
-                        $budgetReached = true;
-                        break 2;
-                    }
-
-                    $userId = (int) $recipient['usr_id'];
-
-                    if ($dryRun) {
-                        if ($this->repository->isClaimed($eventId, $userId)) {
-                            continue;
-                        }
-                        $dryRunMail = new SystemMail($this->database);
-                        if ($dryRunMail->addRecipientsByUser((string) $recipient['usr_uuid']) === 0) {
-                            continue;
-                        }
-                        $sent++;
-                        continue;
-                    }
-
-                    if (!$this->repository->claim($eventId, $userId)) {
-                        continue;
-                    }
-
-                    try {
-                        if (!$this->sendReminder($event, $userId, (string) $recipient['usr_uuid'])) {
-                            $this->repository->release($eventId, $userId);
-                            $failed++;
-                            continue;
-                        }
-                        $sent++;
-                    } catch (Throwable $exception) {
-                        $this->repository->release($eventId, $userId);
-                        $failed++;
-                        $this->logError(
-                            'Could not send event reminder for event ID ' . $eventId
-                            . ' to user ID ' . $userId . ': ' . $exception->getMessage()
-                        );
-                    }
-                }
-            } catch (Throwable $exception) {
-                $failed++;
-                $this->logError(
-                    'Error processing event reminder for event ID ' . $eventId . ': ' . $exception->getMessage()
-                );
-            }
-        }
-
-        if ($processedEvents === 0) {
-            return null;
-        }
-
-        $summary = ($dryRun ? 'Would send ' : 'Sent ') . $sent . ' reminder(s) for '
-            . $processedEvents . ' event(s).';
-        if ($failed > 0) {
-            $summary .= ' ' . $failed . ' failed.';
-        }
-        if ($budgetReached) {
-            $summary .= ' Time budget reached.';
-        }
-
-        return $summary;
+        return $cached === '' || $cached < $today;
     }
 
     /**
@@ -160,10 +244,10 @@ class EventReminderService
         global $gLogger;
 
         try {
-            (new self($db))->runIfDue(false, self::REQUEST_TIME_BUDGET_SECONDS);
+            (new self($db))->runIfDue(false, false, self::REQUEST_TIME_BUDGET_SECONDS);
         } catch (Throwable $exception) {
             $gLogger->warning(
-                'The event reminder check failed.',
+                'The event reminder check failed; it is repeated in ' . intdiv(self::RETRY_DELAY, 60) . ' minutes.',
                 array('message' => $exception->getMessage())
             );
         }
@@ -223,7 +307,7 @@ class EventReminderService
         $htmlMail = $gSettingsManager->getBool('mail_html_registered_users');
         $eventName = (string) $event->getValue('dat_headline');
         $eventPeriod = $event->getDateTimePeriod();
-        $eventTimezone = $gTimezone !== '' ? $gTimezone : date_default_timezone_get();
+        $eventTimezone = $gTimezone ?: date_default_timezone_get();
 
         if ($htmlMail) {
             $eventName = htmlspecialchars($eventName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -251,6 +335,94 @@ class EventReminderService
         }
 
         return $mail->sendSystemMail('SYSMAIL_EVENT_REMINDER', $user);
+    }
+
+    /**
+     * The value of a lock: the time until which it holds, and a mark that tells the locks apart.
+     */
+    private static function lockValue(int $until, string $mark): string
+    {
+        return date('Y-m-d H:i:s', $until) . ' ' . $mark;
+    }
+
+    /**
+     * Take the lock of the current organization, unless it is held. A lock holds until the time it
+     * names, so the lock of a run that was killed expires after LOCK_TIMEOUT.
+     *
+     * @param bool $ignoreRetryDelay Take a lock that only makes a failed run wait.
+     * @return string|null The lock value needed by unlock(), or null if the lock is held.
+     * @throws Throwable
+     */
+    private function lock(bool $ignoreRetryDelay = false): ?string
+    {
+        global $gCurrentOrgId;
+
+        $now = time();
+        $lock = self::lockValue($now + self::LOCK_TIMEOUT, bin2hex(random_bytes(4)));
+        $current = $this->readPreference(self::LOCK_SETTING);
+
+        if ($current === false) {
+            $inserted = $this->database->queryPrepared(
+                'INSERT INTO ' . TBL_PREFERENCES . ' (prf_org_id, prf_name, prf_value) VALUES (?, ?, ?)',
+                array((int) $gCurrentOrgId, self::LOCK_SETTING, $lock),
+                false
+            );
+            return $inserted === false ? null : $lock;
+        }
+
+        $current = (string) $current;
+        $held = $current !== '' && (int) strtotime(substr($current, 0, 19)) > $now;
+        if ($held && !($ignoreRetryDelay && str_ends_with($current, ' ' . self::RETRY_MARK))) {
+            return null;
+        }
+
+        return $this->replacePreference(self::LOCK_SETTING, $current, $lock) ? $lock : null;
+    }
+
+    /**
+     * Release the lock, unless another run took it over in the meantime.
+     *
+     * @throws Throwable
+     */
+    private function unlock(string $lock): void
+    {
+        $this->replacePreference(self::LOCK_SETTING, $lock, '');
+    }
+
+    /**
+     * The value of a preference of the current organization, read from the database and not from
+     * the settings of the session, or false if there is none.
+     *
+     * @return string|false
+     * @throws Throwable
+     */
+    private function readPreference(string $name): string|false
+    {
+        global $gCurrentOrgId;
+
+        $value = $this->database->queryPrepared(
+            'SELECT prf_value FROM ' . TBL_PREFERENCES . ' WHERE prf_org_id = ? AND prf_name = ?',
+            array((int) $gCurrentOrgId, $name)
+        )->fetchColumn();
+
+        return $value === false ? false : (string) $value;
+    }
+
+    /**
+     * Change a preference of the current organization from $expected to $value, but only if it
+     * still has the value $expected.
+     *
+     * @throws Throwable
+     */
+    private function replacePreference(string $name, string $expected, string $value): bool
+    {
+        global $gCurrentOrgId;
+
+        return $this->database->queryPrepared(
+            'UPDATE ' . TBL_PREFERENCES . ' SET prf_value = ?
+              WHERE prf_org_id = ? AND prf_name = ? AND prf_value = ?',
+            array($value, (int) $gCurrentOrgId, $name, $expected)
+        )->rowCount() === 1;
     }
 
     private function logError(string $message): void

@@ -338,8 +338,9 @@ if (PHP_SAPI !== 'cli' && MembershipPeriodService::mayBeDue()) {
 }
 
 // Send due event reminders after the response has been sent. On the command line the maintenance
-// job "event-reminders" handles this, so the listener is only registered for web requests.
-if (PHP_SAPI !== 'cli') {
+// job "event-reminders" handles this, so the listener is only registered for web requests and only
+// when today has not been processed yet.
+if (PHP_SAPI !== 'cli' && EventReminderService::mayBeDue()) {
     Hooks::addAction('request_finished', static function () use ($gDb): void {
         EventReminderService::runIfDueSilently($gDb);
     }, Hooks::DEFAULT_PRIORITY, 0, 'event-reminders');

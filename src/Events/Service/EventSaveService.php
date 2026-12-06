@@ -226,7 +226,14 @@ class EventSaveService
         $originalBegin = (string) $event->getValue('dat_begin', 'Y-m-d H:i:s');
         $originalReminderDays = (int) $event->getValue('dat_reminder_days');
         $seriesRecurrenceId = $isSeriesUpdate ? $this->getEventRecurrenceId($event) : 0;
-        $beginChanged = $eventUUID !== '' && (string) $formValues['dat_begin'] !== $originalBegin;
+        $beginChanged = false;
+        if ($eventUUID !== '' && $originalBegin !== '') {
+            // The form and the CLI submit minutes, while dat_begin is stored with seconds.
+            // Compare normalized values so saving an event without changing its start keeps the
+            // reminder timestamp.
+            $beginChanged = (new DateTimeImmutable($originalBegin))->format('Y-m-d H:i')
+                !== (new DateTimeImmutable((string) $formValues['dat_begin']))->format('Y-m-d H:i');
+        }
         $reminderDaysChanged = array_key_exists('dat_reminder_days', $formValues)
             && (int) $formValues['dat_reminder_days'] !== $originalReminderDays;
         $recurrenceRule = $isExistingRecurringEvent && !$isSeriesUpdate ? null : $this->createEventRecurrenceRuleFromFormValues($formValues, $startDateTime);
@@ -360,7 +367,7 @@ class EventSaveService
             );
 
             if (($beginChanged || $reminderDaysChanged || $recurrenceRuleChanged) && $seriesRecurrenceId > 0) {
-                (new EventReminderRepository($gDb))->deleteForSeries($seriesRecurrenceId);
+                (new EventReminderRepository($gDb))->resetForSeries($seriesRecurrenceId);
             }
 
             return $event;
@@ -392,7 +399,7 @@ class EventSaveService
             });
 
             if (($beginChanged || $reminderDaysChanged) && $eventUUID !== '') {
-                (new EventReminderRepository($gDb))->deleteForEvent((int) $event->getValue('dat_id'));
+                (new EventReminderRepository($gDb))->resetForEvent((int) $event->getValue('dat_id'));
             }
         }
 

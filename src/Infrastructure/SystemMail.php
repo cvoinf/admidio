@@ -167,6 +167,11 @@ class SystemMail extends Email
             if ($this->getMailText($systemMailId, $user) !== '') {
                 $this->setSender($gSettingsManager->getString('mail_sender_email'), $gSettingsManager->getString('mail_sender_name'));
                 $this->setSubject($this->smMailHeader);
+                if ($this->isHtmlMail()) {
+                    // The source text is plain text. HTML mails need explicit line breaks after
+                    // escaped placeholders have been inserted.
+                    $this->smMailText = nl2br($this->smMailText);
+                }
                 $this->setText($this->smMailText);
 
                 $returnMessage = $this->sendEmail();

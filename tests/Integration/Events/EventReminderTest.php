@@ -2,9 +2,8 @@
 /**
  * Event reminder tests
  *
- * Reminder state is stored per event and user. The tests cover duplicate suppression,
- * skipping confirmed or declined participants, the due window, invited event-role members
- * and filtering disabled or cancelled events.
+ * Reminder state is stored once per event. The tests cover the event claim, the daily gate,
+ * duplicate suppression, the due window, invited event-role members and the mail customisation.
  */
 
 namespace Admidio\Tests\Integration\Events;
@@ -12,9 +11,11 @@ namespace Admidio\Tests\Integration\Events;
 use Admidio\Events\Entity\Event;
 use Admidio\Events\Repository\EventReminderRepository;
 use Admidio\Events\Service\EventReminderService;
+use Admidio\Events\Service\EventSaveService;
 use Admidio\Events\ValueObject\Participants;
 use Admidio\Hooks\Hooks;
 use Admidio\Infrastructure\SystemMail;
+use Admidio\ProfileFields\Entity\ProfileField;
 use Admidio\Roles\Entity\Membership;
 use Admidio\Roles\Entity\Role;
 use Admidio\Roles\Entity\RolesRights;
@@ -31,17 +32,34 @@ class EventReminderTest extends DatabaseTestCase
     private const ORG_ID = 1;
 
     private int $previousNotificationsEnabled;
+    private int $previousEventsModuleEnabled;
+    private string $previousMailSenderEmail;
+    private string $previousMailSenderName;
 
     protected function setUp(): void
     {
         parent::setUp();
-        $this->previousNotificationsEnabled = $GLOBALS['gSettingsManager']->getBool('system_notifications_enabled') ? 1 : 0;
-        $GLOBALS['gSettingsManager']->set('system_notifications_enabled', 1);
+
+        $settings = $GLOBALS['gSettingsManager'];
+        $this->previousNotificationsEnabled = $settings->getBool('system_notifications_enabled') ? 1 : 0;
+        $this->previousEventsModuleEnabled = $settings->getInt('events_module_enabled');
+        $this->previousMailSenderEmail = $settings->getString('mail_sender_email');
+        $this->previousMailSenderName = $settings->getString('mail_sender_name');
+
+        $settings->set('system_notifications_enabled', 1);
+        $settings->set('events_module_enabled', 1);
+        $settings->set('mail_sender_email', 'admin@example.org');
+        $settings->set('mail_sender_name', 'Admidio Test');
     }
 
     protected function tearDown(): void
     {
-        $GLOBALS['gSettingsManager']->set('system_notifications_enabled', $this->previousNotificationsEnabled);
+        $settings = $GLOBALS['gSettingsManager'];
+        $settings->set('system_notifications_enabled', $this->previousNotificationsEnabled);
+        $settings->set('events_module_enabled', $this->previousEventsModuleEnabled);
+        $settings->set('mail_sender_email', $this->previousMailSenderEmail);
+        $settings->set('mail_sender_name', $this->previousMailSenderName);
+
         parent::tearDown();
     }
 
@@ -114,28 +132,24 @@ class EventReminderTest extends DatabaseTestCase
     private function createUserWithEmail(AdmidioTestFixture $fixture, string $login, string $email): array
     {
         $user = $fixture->createAndSaveUser($login, $email);
-        $emailFieldId = (int) $this->getDatabase()->queryPrepared(
+        $this->addUserData((int) $user['usr_id'], 'EMAIL', $email);
+        $this->addUserData((int) $user['usr_id'], 'FIRST_NAME', 'Reminder');
+        $this->addUserData((int) $user['usr_id'], 'LAST_NAME', $login);
+
+        return $user;
+    }
+
+    private function addUserData(int $userId, string $fieldName, string $value): void
+    {
+        $fieldId = (int) $this->getDatabase()->queryPrepared(
             'SELECT usf_id FROM ' . TBL_USER_FIELDS . ' WHERE usf_name_intern = ?',
-            ['EMAIL']
+            [$fieldName]
         )->fetchColumn();
 
         $this->getDatabase()->queryPrepared(
             'INSERT INTO ' . TBL_USER_DATA . ' (usd_usr_id, usd_usf_id, usd_value) VALUES (?, ?, ?)',
-            [$user['usr_id'], $emailFieldId, $email]
+            [$userId, $fieldId, $value]
         );
-
-        foreach (array('FIRST_NAME' => 'Reminder', 'LAST_NAME' => $login) as $fieldName => $value) {
-            $fieldId = (int) $this->getDatabase()->queryPrepared(
-                'SELECT usf_id FROM ' . TBL_USER_FIELDS . ' WHERE usf_name_intern = ?',
-                [$fieldName]
-            )->fetchColumn();
-            $this->getDatabase()->queryPrepared(
-                'INSERT INTO ' . TBL_USER_DATA . ' (usd_usr_id, usd_usf_id, usd_value) VALUES (?, ?, ?)',
-                [$user['usr_id'], $fieldId, $value]
-            );
-        }
-
-        return $user;
     }
 
     private function setParticipationMembership(int $roleId, int $userId, int $approvalState): void
@@ -151,10 +165,80 @@ class EventReminderTest extends DatabaseTestCase
         });
     }
 
+    private function runDryService(): ?string
+    {
+        return $this->asAdministrator(function (): ?string {
+            return (new EventReminderService($this->getDatabase()))->runIfDue(true);
+        });
+    }
+
+    private function eventReminderSentAt(int $eventId): ?string
+    {
+        $value = $this->getDatabase()->queryPrepared(
+            'SELECT dat_reminder_sent FROM ' . TBL_EVENTS . ' WHERE dat_id = ?',
+            [$eventId]
+        )->fetchColumn();
+
+        return $value === false || $value === null ? null : (string) $value;
+    }
+
+    private function allowNextDailyRun(): void
+    {
+        $GLOBALS['gSettingsManager']->set(
+            EventReminderService::SETTING,
+            date('Y-m-d', strtotime(DATE_NOW . ' -1 day'))
+        );
+    }
+
+    private function saveEventWithNewValues(array $event, string $fromTime, ?string $headline = null): void
+    {
+        $db = $this->getDatabase();
+        $uuid = (string) $db->queryPrepared('SELECT dat_uuid FROM ' . TBL_EVENTS . ' WHERE dat_id = ?', [$event['dat_id']])->fetchColumn();
+        $row = $db->queryPrepared(
+            'SELECT dat_headline, dat_begin, dat_end, dat_reminder_days FROM ' . TBL_EVENTS . ' WHERE dat_id = ?',
+            [$event['dat_id']]
+        )->fetch();
+        $catUuid = (string) $db->queryPrepared(
+            'SELECT cat_uuid FROM ' . TBL_CATEGORIES . ' WHERE cat_id = ?',
+            [$this->categoryId('EVT')]
+        )->fetchColumn();
+
+        (new EventSaveService($db))->saveData($uuid, [
+            'dat_headline' => $headline ?? $row['dat_headline'],
+            'dat_location' => '',
+            'dat_all_day' => '0',
+            'event_from' => substr((string) $row['dat_begin'], 0, 10),
+            'event_from_time' => $fromTime,
+            'event_to' => substr((string) $row['dat_end'], 0, 10),
+            'event_to_time' => substr((string) $row['dat_end'], 11, 5),
+            'cat_uuid' => $catUuid,
+            'dat_max_members' => 0,
+            'event_participation_possible' => 0,
+            'event_deadline' => '',
+            'event_deadline_time' => '',
+            'dat_reminder_days' => (int) $row['dat_reminder_days'],
+        ]);
+    }
+
+    private function createSecondEmailProfileField(AdmidioTestFixture $fixture): int
+    {
+        return $this->asAdministrator(function () use ($fixture): int {
+            $category = $fixture->createAndSaveCategory('Second email fields', 'USF', self::ORG_ID);
+            $field = new ProfileField($this->getDatabase());
+            $field->setValue('usf_cat_id', (int) $category['cat_id']);
+            $field->setValue('usf_type', 'EMAIL');
+            $field->setValue('usf_name', 'Second email address');
+            $field->setValue('usf_name_intern', 'EMAIL_SECOND');
+            $field->save();
+
+            return (int) $field->getValue('usf_id');
+        });
+    }
+
     /**
-     * @testdox A due reminder is sent once per user and persisted
+     * @testdox A due reminder is sent once per event and persisted on the event
      */
-    public function testReminderIsSentOncePerUser(): void
+    public function testReminderIsSentOncePerEvent(): void
     {
         $fixture = $this->getFixture();
         $eligibleRole = $fixture->createAndSaveRole('Reminder eligible', self::ORG_ID);
@@ -172,12 +256,14 @@ class EventReminderTest extends DatabaseTestCase
 
         try {
             $this->assertSame('Sent 1 reminder(s) for 1 event(s).', $this->runService());
+            $this->assertNotNull($this->eventReminderSentAt($event['dat_id']));
 
-            $sql = 'SELECT COUNT(*) FROM ' . TBL_EVENT_REMINDER_SENT . ' WHERE ers_dat_id = ? AND ers_usr_id = ?';
-            $this->assertSame(1, (int) $this->getDatabase()->queryPrepared($sql, [$event['dat_id'], $alice['usr_id']])->fetchColumn());
+            // The same day is gated even if the event were due again.
+            $this->assertNull($this->runService());
 
-            $this->assertSame('Sent 0 reminder(s) for 1 event(s).', $this->runService());
-            $this->assertSame(1, (int) $this->getDatabase()->queryPrepared($sql, [$event['dat_id'], $alice['usr_id']])->fetchColumn());
+            // Clearing the daily gate must still not repeat an already claimed event.
+            $this->allowNextDailyRun();
+            $this->assertNull($this->runService());
         } finally {
             if ($previousDisableEmailSending === null) {
                 unset($GLOBALS['gDisableEmailSending']);
@@ -188,9 +274,9 @@ class EventReminderTest extends DatabaseTestCase
     }
 
     /**
-     * @testdox A dry run counts due reminders without sending or persisting state
+     * @testdox A dry run counts due recipients without claiming the event
      */
-    public function testDryRunDoesNotSendOrPersistState(): void
+    public function testDryRunDoesNotClaimEvent(): void
     {
         $fixture = $this->getFixture();
         $eligibleRole = $fixture->createAndSaveRole('Reminder dry run', self::ORG_ID);
@@ -203,40 +289,29 @@ class EventReminderTest extends DatabaseTestCase
                 ->addRoles([$eligibleRole['rol_id']]);
         });
 
-        $result = $this->asAdministrator(function (): ?string {
-            return (new EventReminderService($this->getDatabase()))->runIfDue(true);
-        });
-
-        $this->assertSame('Would send 1 reminder(s) for 1 event(s).', $result);
-        $sql = 'SELECT COUNT(*) FROM ' . TBL_EVENT_REMINDER_SENT . ' WHERE ers_dat_id = ?';
-        $this->assertSame(0, (int) $this->getDatabase()->queryPrepared($sql, [$event['dat_id']])->fetchColumn());
+        $this->assertSame('Would send 1 reminder(s) for 1 event(s).', $this->runDryService());
+        $this->assertNull($this->eventReminderSentAt($event['dat_id']));
     }
 
     /**
-     * @testdox A dry run does not count recipients that are already claimed
+     * @testdox The events module switch stops reminders
      */
-    public function testDryRunSkipsClaimedRecipients(): void
+    public function testDisabledEventsModuleStopsReminders(): void
     {
         $fixture = $this->getFixture();
-        $eligibleRole = $fixture->createAndSaveRole('Reminder dry run claimed', self::ORG_ID);
-        $alice = $this->createUserWithEmail($fixture, 'dryRunClaimedAlice', 'dry-run-claimed-alice@example.local');
+        $eligibleRole = $fixture->createAndSaveRole('Reminder module disabled', self::ORG_ID);
+        $alice = $this->createUserWithEmail($fixture, 'moduleDisabledAlice', 'module-disabled-alice@example.local');
         $fixture->assignUserToRole($alice['usr_id'], $eligibleRole['rol_id']);
 
-        $event = $this->createEventWithReminder('Dry run claimed event', date('Y-m-d', strtotime(DATE_NOW . ' +3 days')));
-        $this->asAdministrator(function () use ($event, $eligibleRole, $alice) {
+        $event = $this->createEventWithReminder('Module disabled event', date('Y-m-d', strtotime(DATE_NOW . ' +3 days')));
+        $this->asAdministrator(function () use ($event, $eligibleRole) {
             (new RolesRights($this->getDatabase(), 'event_participation', $event['dat_id']))
                 ->addRoles([$eligibleRole['rol_id']]);
-            $this->getDatabase()->queryPrepared(
-                'INSERT INTO ' . TBL_EVENT_REMINDER_SENT . ' (ers_dat_id, ers_usr_id, ers_timestamp_sent) VALUES (?, ?, ?)',
-                [$event['dat_id'], $alice['usr_id'], DATETIME_NOW]
-            );
         });
 
-        $result = $this->asAdministrator(function (): ?string {
-            return (new EventReminderService($this->getDatabase()))->runIfDue(true);
-        });
-
-        $this->assertSame('Would send 0 reminder(s) for 1 event(s).', $result);
+        $GLOBALS['gSettingsManager']->set('events_module_enabled', 0);
+        $this->assertNull($this->runService());
+        $this->assertNull($this->eventReminderSentAt($event['dat_id']));
     }
 
     /**
@@ -267,14 +342,7 @@ class EventReminderTest extends DatabaseTestCase
 
         try {
             $this->assertSame('Sent 1 reminder(s) for 1 event(s).', $this->runService());
-
-            $sql = 'SELECT ers_usr_id FROM ' . TBL_EVENT_REMINDER_SENT . ' WHERE ers_dat_id = ?';
-            $remindedUserIds = array_map(
-                'intval',
-                $this->getDatabase()->queryPrepared($sql, [$event['dat_id']])->fetchAll(\PDO::FETCH_COLUMN)
-            );
-
-            $this->assertSame([$alice['usr_id']], $remindedUserIds);
+            $this->assertNotNull($this->eventReminderSentAt($event['dat_id']));
         } finally {
             if ($previousDisableEmailSending === null) {
                 unset($GLOBALS['gDisableEmailSending']);
@@ -302,9 +370,7 @@ class EventReminderTest extends DatabaseTestCase
 
         try {
             $this->assertSame('Sent 1 reminder(s) for 1 event(s).', $this->runService());
-
-            $sql = 'SELECT COUNT(*) FROM ' . TBL_EVENT_REMINDER_SENT . ' WHERE ers_dat_id = ? AND ers_usr_id = ?';
-            $this->assertSame(1, (int) $this->getDatabase()->queryPrepared($sql, [$event['dat_id'], $alice['usr_id']])->fetchColumn());
+            $this->assertNotNull($this->eventReminderSentAt($event['dat_id']));
         } finally {
             if ($previousDisableEmailSending === null) {
                 unset($GLOBALS['gDisableEmailSending']);
@@ -339,9 +405,7 @@ class EventReminderTest extends DatabaseTestCase
 
         try {
             Hooks::doAction('request_finished');
-
-            $sql = 'SELECT COUNT(*) FROM ' . TBL_EVENT_REMINDER_SENT . ' WHERE ers_dat_id = ? AND ers_usr_id = ?';
-            $this->assertSame(1, (int) $db->queryPrepared($sql, [$event['dat_id'], $alice['usr_id']])->fetchColumn());
+            $this->assertNotNull($this->eventReminderSentAt($event['dat_id']));
         } finally {
             Hooks::removeAction('request_finished', 'event-reminder-request-test');
             if ($previousDisableEmailSending === null) {
@@ -353,7 +417,7 @@ class EventReminderTest extends DatabaseTestCase
     }
 
     /**
-     * @testdox One recipient without an address does not stop the other recipients
+     * @testdox A partially successful event keeps its claim to avoid duplicate mails
      */
     public function testOneFailingRecipientDoesNotStopOthers(): void
     {
@@ -376,13 +440,40 @@ class EventReminderTest extends DatabaseTestCase
         try {
             $summary = $this->runService();
             $this->assertStringContainsString('Sent 1 reminder(s)', (string) $summary);
+            $this->assertStringContainsString('1 failed', (string) $summary);
+            $this->assertNotNull($this->eventReminderSentAt($event['dat_id']));
+        } finally {
+            if ($previousDisableEmailSending === null) {
+                unset($GLOBALS['gDisableEmailSending']);
+            } else {
+                $GLOBALS['gDisableEmailSending'] = $previousDisableEmailSending;
+            }
+        }
+    }
 
-            $sql = 'SELECT ers_usr_id FROM ' . TBL_EVENT_REMINDER_SENT . ' WHERE ers_dat_id = ?';
-            $remindedUserIds = array_map(
-                'intval',
-                $this->getDatabase()->queryPrepared($sql, [$event['dat_id']])->fetchAll(\PDO::FETCH_COLUMN)
-            );
-            $this->assertSame([$alice['usr_id']], $remindedUserIds);
+    /**
+     * @testdox An event with no deliverable mail releases its claim for a later retry
+     */
+    public function testEventWithoutDeliverableMailReleasesClaim(): void
+    {
+        $fixture = $this->getFixture();
+        $eligibleRole = $fixture->createAndSaveRole('Reminder no addresses', self::ORG_ID);
+        $bob = $fixture->createAndSaveUser('noAddressAll', 'no-address-all@example.local');
+        $fixture->assignUserToRole($bob['usr_id'], $eligibleRole['rol_id']);
+
+        $event = $this->createEventWithReminder('No address event', date('Y-m-d', strtotime(DATE_NOW . ' +3 days')));
+        $this->asAdministrator(function () use ($event, $eligibleRole) {
+            (new RolesRights($this->getDatabase(), 'event_participation', $event['dat_id']))
+                ->addRoles([$eligibleRole['rol_id']]);
+        });
+
+        $previousDisableEmailSending = $GLOBALS['gDisableEmailSending'] ?? null;
+        $GLOBALS['gDisableEmailSending'] = true;
+
+        try {
+            $summary = $this->runService();
+            $this->assertStringContainsString('Sent 0 reminder(s)', (string) $summary);
+            $this->assertNull($this->eventReminderSentAt($event['dat_id']));
         } finally {
             if ($previousDisableEmailSending === null) {
                 unset($GLOBALS['gDisableEmailSending']);
@@ -399,13 +490,10 @@ class EventReminderTest extends DatabaseTestCase
     {
         $fixture = $this->getFixture();
         $alice = $this->createUserWithEmail($fixture, 'allAddressesAlice', 'all-addresses-alice@example.local');
-        $emailFieldId = (int) $this->getDatabase()->queryPrepared(
-            'SELECT usf_id FROM ' . TBL_USER_FIELDS . ' WHERE usf_name_intern = ?',
-            ['EMAIL']
-        )->fetchColumn();
+        $secondEmailFieldId = $this->createSecondEmailProfileField($fixture);
         $this->getDatabase()->queryPrepared(
             'INSERT INTO ' . TBL_USER_DATA . ' (usd_usr_id, usd_usf_id, usd_value) VALUES (?, ?, ?)',
-            [$alice['usr_id'], $emailFieldId, 'all-addresses-alice-second@example.local']
+            [$alice['usr_id'], $secondEmailFieldId, 'all-addresses-alice-second@example.local']
         );
 
         $previousAllAddresses = $GLOBALS['gSettingsManager']->getBool('mail_send_to_all_addresses');
@@ -415,6 +503,48 @@ class EventReminderTest extends DatabaseTestCase
             $this->assertSame(2, $mail->addRecipientsByUser((string) $alice['usr_uuid']));
         } finally {
             $GLOBALS['gSettingsManager']->set('mail_send_to_all_addresses', $previousAllAddresses ? 1 : 0);
+        }
+    }
+
+    /**
+     * @testdox Saving an event without changing its start keeps the reminder timestamp
+     */
+    public function testSavingEventWithoutStartChangeKeepsReminderState(): void
+    {
+        $fixture = $this->getFixture();
+        $eligibleRole = $fixture->createAndSaveRole('Reminder save state', self::ORG_ID);
+        $alice = $this->createUserWithEmail($fixture, 'saveStateAlice', 'save-state-alice@example.local');
+        $fixture->assignUserToRole($alice['usr_id'], $eligibleRole['rol_id']);
+
+        $event = $this->createEventWithReminder('Save state event', date('Y-m-d', strtotime(DATE_NOW . ' +3 days')));
+        $this->asAdministrator(function () use ($event, $eligibleRole) {
+            (new RolesRights($this->getDatabase(), 'event_participation', $event['dat_id']))
+                ->addRoles([$eligibleRole['rol_id']]);
+        });
+
+        $previousDisableEmailSending = $GLOBALS['gDisableEmailSending'] ?? null;
+        $GLOBALS['gDisableEmailSending'] = true;
+
+        try {
+            $this->runService();
+            $sentAt = $this->eventReminderSentAt($event['dat_id']);
+            $this->assertNotNull($sentAt);
+
+            $this->asAdministrator(function () use ($event): void {
+                $this->saveEventWithNewValues($event, '09:00');
+            });
+            $this->assertSame($sentAt, $this->eventReminderSentAt($event['dat_id']));
+
+            $this->asAdministrator(function () use ($event): void {
+                $this->saveEventWithNewValues($event, '10:00');
+            });
+            $this->assertNull($this->eventReminderSentAt($event['dat_id']));
+        } finally {
+            if ($previousDisableEmailSending === null) {
+                unset($GLOBALS['gDisableEmailSending']);
+            } else {
+                $GLOBALS['gDisableEmailSending'] = $previousDisableEmailSending;
+            }
         }
     }
 

@@ -490,7 +490,8 @@ final class CoreTasks
             return $count === null ? 'done today already, or running' : $count . ' memberships started or ended';
         }, 'Report the memberships that started or ended since the last run, once per day.');
         CliTaskRegistry::registerCoreMaintenanceJob('event-reminders', static function (): string {
-            return (new EventReminderService($GLOBALS['gDb']))->runIfDue() ?? 'nothing due';
+            // the cron job repeats a failed run at once, without its retry delay
+            return (new EventReminderService($GLOBALS['gDb']))->runIfDue(false, true) ?? 'nothing due';
         }, 'Send the reminder mails that are due for upcoming events.');
     }
 

@@ -441,6 +441,26 @@ DEFAULT CHARSET = utf8mb4
 COLLATE = utf8mb4_unicode_ci;
 
 /*==============================================================*/
+/* Table: adm_mail_oauth_tokens                                 */
+/*==============================================================*/
+CREATE TABLE %PREFIX%_mail_oauth_tokens
+(
+    mot_id                      integer unsigned    NOT NULL    AUTO_INCREMENT,
+    mot_org_id                  integer unsigned    NOT NULL,
+    mot_refresh_token           text,
+    mot_access_token            text,
+    mot_access_token_expires    timestamp           NULL        DEFAULT NULL,
+    mot_timestamp_create        timestamp           NOT NULL    DEFAULT CURRENT_TIMESTAMP,
+    mot_timestamp_change        timestamp           NULL        DEFAULT NULL,
+    PRIMARY KEY (mot_id)
+)
+ENGINE = InnoDB
+DEFAULT CHARSET = utf8mb4
+COLLATE = utf8mb4_unicode_ci;
+
+CREATE UNIQUE INDEX %PREFIX%_idx_mot_org_id ON %PREFIX%_mail_oauth_tokens (mot_org_id);
+
+/*==============================================================*/
 /* Table: adm_members                                           */
 /*==============================================================*/
 CREATE TABLE %PREFIX%_members
@@ -1511,6 +1531,9 @@ ALTER TABLE %PREFIX%_lists
 ALTER TABLE %PREFIX%_list_columns
     ADD CONSTRAINT %PREFIX%_fk_lsc_lst         FOREIGN KEY (lsc_lst_id)         REFERENCES %PREFIX%_lists (lst_id)               ON DELETE RESTRICT ON UPDATE RESTRICT,
     ADD CONSTRAINT %PREFIX%_fk_lsc_usf         FOREIGN KEY (lsc_usf_id)         REFERENCES %PREFIX%_user_fields (usf_id)         ON DELETE RESTRICT ON UPDATE RESTRICT;
+
+ALTER TABLE %PREFIX%_mail_oauth_tokens
+    ADD CONSTRAINT %PREFIX%_fk_mot_org         FOREIGN KEY (mot_org_id)         REFERENCES %PREFIX%_organizations (org_id)       ON DELETE CASCADE ON UPDATE RESTRICT;
 
 ALTER TABLE %PREFIX%_members
     ADD CONSTRAINT %PREFIX%_fk_mem_rol         FOREIGN KEY (mem_rol_id)         REFERENCES %PREFIX%_roles (rol_id)               ON DELETE RESTRICT ON UPDATE RESTRICT,

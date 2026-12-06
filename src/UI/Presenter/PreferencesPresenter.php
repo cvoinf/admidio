@@ -11,6 +11,8 @@ use Admidio\Infrastructure\Entity\Text;
 use Admidio\Infrastructure\Language;
 use Admidio\Infrastructure\InstallationSettings;
 use Admidio\Infrastructure\InstallationStatistics;
+use Admidio\Infrastructure\Service\MailOAuthService;
+use Admidio\Infrastructure\Service\MailOAuthTokenService;
 use Admidio\Infrastructure\Utils\FileSystemUtils;
 use Admidio\Infrastructure\Utils\PhpIniUtils;
 use Admidio\Infrastructure\Utils\SecurityUtils;
@@ -1559,9 +1561,20 @@ class PreferencesPresenter extends PagePresenter
      */
     public function createEmailDispatchForm(): string
     {
-        global $gL10n, $gCurrentOrganization, $gSettingsManager, $gCurrentSession;
+        global $gL10n, $gCurrentOrganization, $gSettingsManager, $gCurrentSession, $gDb, $gCurrentOrgId;
 
         $formValues = $gSettingsManager->getAll();
+
+        $mailAuthMethod = $formValues['mail_smtp_auth_method'] ?? 'password';
+        $oauthProvider = $formValues['mail_smtp_oauth2_provider'] ?? MailOAuthService::PROVIDER_MICROSOFT;
+        $oauthGrantType = $formValues['mail_smtp_oauth2_grant_type'] ?? MailOAuthService::GRANT_AUTHORIZATION_CODE;
+        $oauthTenant = $formValues['mail_smtp_oauth2_tenant'] ?? '';
+        $oauthClientId = $formValues['mail_smtp_oauth2_client_id'] ?? '';
+        $oauthTokenEndpoint = $formValues['mail_smtp_oauth2_token_endpoint'] ?? '';
+        $oauthAuthorizationEndpoint = $formValues['mail_smtp_oauth2_authorization_endpoint'] ?? '';
+        $oauthScope = $formValues['mail_smtp_oauth2_scope'] ?? '';
+        $oauthAllowPrivateNetwork = (bool)($formValues['mail_smtp_oauth2_allow_private_network'] ?? false);
+        $oauthClientSecretStored = (string)($formValues['mail_smtp_oauth2_client_secret'] ?? '') !== '';
 
         $formEmailDispatch = new FormPresenter(
             'adm_preferences_form_email_dispatch',
@@ -1660,6 +1673,16 @@ class PreferencesPresenter extends PagePresenter
             array('helpTextId' => 'SYS_SMTP_AUTH_DESC')
         );
         $selectBoxEntries = array(
+            'password' => $gL10n->get('SYS_SMTP_AUTH_METHOD_PASSWORD'),
+            'oauth2' => $gL10n->get('SYS_SMTP_AUTH_METHOD_OAUTH2')
+        );
+        $formEmailDispatch->addRadioButton(
+            'mail_smtp_auth_method',
+            $gL10n->get('SYS_SMTP_AUTH_METHOD'),
+            $selectBoxEntries,
+            array('defaultValue' => $mailAuthMethod, 'helpTextId' => 'SYS_SMTP_AUTH_METHOD_DESC')
+        );
+        $selectBoxEntries = array(
             '' => $gL10n->get('SYS_AUTO_DETECT'),
             'LOGIN' => $gL10n->get('SYS_SMTP_AUTH_LOGIN'),
             'PLAIN' => $gL10n->get('SYS_SMTP_AUTH_PLAIN'),
@@ -1683,6 +1706,152 @@ class PreferencesPresenter extends PagePresenter
             $formValues['mail_smtp_password'],
             self::preferenceInputOptions('mail_smtp_password', array('type' => 'password', 'helpTextId' => 'SYS_SMTP_PASSWORD_DESC'))
         );
+
+        $selectBoxEntries = array(
+            MailOAuthService::PROVIDER_MICROSOFT => $gL10n->get('SYS_SMTP_OAUTH2_PROVIDER_MICROSOFT'),
+            MailOAuthService::PROVIDER_GOOGLE => $gL10n->get('SYS_SMTP_OAUTH2_PROVIDER_GOOGLE'),
+            MailOAuthService::PROVIDER_GENERIC => $gL10n->get('SYS_SMTP_OAUTH2_PROVIDER_GENERIC')
+        );
+        $formEmailDispatch->addSelectBox(
+            'mail_smtp_oauth2_provider',
+            $gL10n->get('SYS_SMTP_OAUTH2_PROVIDER'),
+            $selectBoxEntries,
+            array('defaultValue' => $oauthProvider, 'showContextDependentFirstEntry' => false, 'helpTextId' => 'SYS_SMTP_OAUTH2_PROVIDER_DESC')
+        );
+        $selectBoxEntries = array(
+            MailOAuthService::GRANT_AUTHORIZATION_CODE => $gL10n->get('SYS_SMTP_OAUTH2_GRANT_AUTHORIZATION_CODE'),
+            MailOAuthService::GRANT_CLIENT_CREDENTIALS => $gL10n->get('SYS_SMTP_OAUTH2_GRANT_CLIENT_CREDENTIALS')
+        );
+        $formEmailDispatch->addSelectBox(
+            'mail_smtp_oauth2_grant_type',
+            $gL10n->get('SYS_SMTP_OAUTH2_GRANT_TYPE'),
+            $selectBoxEntries,
+            array('defaultValue' => $oauthGrantType, 'showContextDependentFirstEntry' => false, 'helpTextId' => 'SYS_SMTP_OAUTH2_GRANT_TYPE_DESC')
+        );
+        $formEmailDispatch->addInput(
+            'mail_smtp_oauth2_tenant',
+            $gL10n->get('SYS_SMTP_OAUTH2_TENANT'),
+            $oauthTenant,
+            self::preferenceInputOptions('mail_smtp_oauth2_tenant', array('helpTextId' => 'SYS_SMTP_OAUTH2_TENANT_DESC'))
+        );
+        $formEmailDispatch->addInput(
+            'mail_smtp_oauth2_client_id',
+            $gL10n->get('SYS_SMTP_OAUTH2_CLIENT_ID'),
+            $oauthClientId,
+            self::preferenceInputOptions('mail_smtp_oauth2_client_id', array('helpTextId' => 'SYS_SMTP_OAUTH2_CLIENT_ID_DESC'))
+        );
+        $formEmailDispatch->addInput(
+            'mail_smtp_oauth2_client_secret',
+            $gL10n->get('SYS_SMTP_OAUTH2_CLIENT_SECRET'),
+            '',
+            self::preferenceInputOptions('mail_smtp_oauth2_client_secret', array(
+                'type' => 'password',
+                'autocomplete' => 'new-password',
+                'placeholder' => $gL10n->get('SYS_SMTP_OAUTH2_CLIENT_SECRET_KEEP'),
+                'helpTextId' => 'SYS_SMTP_OAUTH2_CLIENT_SECRET_DESC'
+            ))
+        );
+        if ($oauthClientSecretStored) {
+            $formEmailDispatch->addCheckbox(
+                'mail_smtp_oauth2_client_secret_remove',
+                $gL10n->get('SYS_SMTP_OAUTH2_CLIENT_SECRET_REMOVE'),
+                false
+            );
+        }
+        $formEmailDispatch->addInput(
+            'mail_smtp_oauth2_token_endpoint',
+            $gL10n->get('SYS_SMTP_OAUTH2_TOKEN_ENDPOINT'),
+            $oauthTokenEndpoint,
+            self::preferenceInputOptions('mail_smtp_oauth2_token_endpoint', array('helpTextId' => 'SYS_SMTP_OAUTH2_TOKEN_ENDPOINT_DESC'))
+        );
+        $formEmailDispatch->addInput(
+            'mail_smtp_oauth2_authorization_endpoint',
+            $gL10n->get('SYS_SMTP_OAUTH2_AUTHORIZATION_ENDPOINT'),
+            $oauthAuthorizationEndpoint,
+            self::preferenceInputOptions('mail_smtp_oauth2_authorization_endpoint', array('helpTextId' => 'SYS_SMTP_OAUTH2_AUTHORIZATION_ENDPOINT_DESC'))
+        );
+        $formEmailDispatch->addInput(
+            'mail_smtp_oauth2_scope',
+            $gL10n->get('SYS_SMTP_OAUTH2_SCOPE'),
+            $oauthScope,
+            self::preferenceInputOptions('mail_smtp_oauth2_scope', array('helpTextId' => 'SYS_SMTP_OAUTH2_SCOPE_DESC'))
+        );
+        $formEmailDispatch->addCheckbox(
+            'mail_smtp_oauth2_allow_private_network',
+            $gL10n->get('SYS_SMTP_OAUTH2_ALLOW_PRIVATE_NETWORK'),
+            $oauthAllowPrivateNetwork,
+            array('helpTextId' => 'SYS_SMTP_OAUTH2_ALLOW_PRIVATE_NETWORK_DESC')
+        );
+
+        $redirectUri = SecurityUtils::encodeUrl(
+            ADMIDIO_URL . FOLDER_MODULES . '/preferences.php',
+            array('mode' => 'oauth_mail_callback')
+        );
+        $html = '<input class="form-control" type="text" value="' . htmlspecialchars($redirectUri, ENT_QUOTES, 'UTF-8') . '" readonly />';
+        $formEmailDispatch->addCustomContent(
+            'mail_smtp_oauth2_redirect_uri',
+            $gL10n->get('SYS_SMTP_OAUTH2_REDIRECT_URI'),
+            $html,
+            array('helpTextId' => 'SYS_SMTP_OAUTH2_REDIRECT_URI_DESC')
+        );
+
+        $oauthTokenRecord = ($mailAuthMethod === 'oauth2'
+            && $oauthGrantType === MailOAuthService::GRANT_AUTHORIZATION_CODE)
+            ? (new MailOAuthTokenService($gDb))->read((int)$gCurrentOrgId)
+            : null;
+        $oauthConnected = $oauthTokenRecord !== null
+            && (string)$oauthTokenRecord->getValue('mot_refresh_token', 'database') !== '';
+        $oauthAccessExpires = $oauthTokenRecord !== null
+            ? (string)$oauthTokenRecord->getValue('mot_access_token_expires', 'database')
+            : '';
+        if ($oauthAccessExpires !== '' && strtotime($oauthAccessExpires) <= time()) {
+            $oauthAccessExpires = '';
+        }
+        $csrfToken = $gCurrentSession->getCsrfToken();
+        $authorizeUrl = SecurityUtils::encodeUrl(
+            ADMIDIO_URL . FOLDER_MODULES . '/preferences.php',
+            array('mode' => 'oauth_mail_authorize')
+        );
+        $disconnectUrl = SecurityUtils::encodeUrl(
+            ADMIDIO_URL . FOLDER_MODULES . '/preferences.php',
+            array('mode' => 'oauth_mail_disconnect')
+        );
+        $csrfTokenAttribute = htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8');
+        $authorizeUrlAttribute = htmlspecialchars($authorizeUrl, ENT_QUOTES, 'UTF-8');
+        $disconnectUrlAttribute = htmlspecialchars($disconnectUrl, ENT_QUOTES, 'UTF-8');
+        $status = $oauthConnected
+            ? '<span class="badge text-bg-success">' . $gL10n->get('SYS_SMTP_OAUTH2_CONNECTED') . '</span>'
+            : '<span class="badge text-bg-secondary">' . $gL10n->get('SYS_SMTP_OAUTH2_NOT_CONNECTED') . '</span>';
+        $action = $oauthConnected
+            ? '<a class="btn btn-secondary admidio-send-csrf-token" href="javascript:void(0);" data-url="' . $disconnectUrlAttribute . '" data-csrf-token="' . $csrfTokenAttribute . '"><i class="bi bi-link-45deg"></i>' . $gL10n->get('SYS_SMTP_OAUTH2_DISCONNECT') . '</a>'
+            : '<a class="btn btn-primary admidio-send-csrf-token" href="javascript:void(0);" data-url="' . $authorizeUrlAttribute . '" data-csrf-token="' . $csrfTokenAttribute . '"><i class="bi bi-box-arrow-in-right"></i>' . $gL10n->get('SYS_SMTP_OAUTH2_AUTHORIZE') . '</a>';
+        $statusDetail = $oauthAccessExpires !== ''
+            ? $gL10n->get('SYS_SMTP_OAUTH2_ACCESS_TOKEN_EXPIRES', array($oauthAccessExpires))
+            : $gL10n->get('SYS_SMTP_OAUTH2_ACCESS_TOKEN_NONE');
+        $html = '<div class="d-flex flex-wrap align-items-center gap-2">' . $status . $action . '</div>'
+            . '<div class="form-text">' . $statusDetail . '</div>'
+            . '<div class="form-text">' . $gL10n->get('SYS_SMTP_OAUTH2_SAVE_FIRST') . '</div>';
+        $formEmailDispatch->addCustomContent(
+            'mail_smtp_oauth2_connect',
+            $gL10n->get('SYS_SMTP_OAUTH2_CONNECTION'),
+            $html,
+            array('helpTextId' => 'SYS_SMTP_OAUTH2_CONNECTION_DESC')
+        );
+
+        $tokenTestUrl = SecurityUtils::encodeUrl(
+            ADMIDIO_URL . FOLDER_MODULES . '/preferences.php',
+            array('mode' => 'oauth_mail_test_token')
+        );
+        $html = '<a class="btn btn-secondary admidio-send-csrf-token" href="javascript:void(0);" data-url="'
+            . htmlspecialchars($tokenTestUrl, ENT_QUOTES, 'UTF-8') . '" data-csrf-token="' . $csrfTokenAttribute
+            . '"><i class="bi bi-key-fill"></i>' . $gL10n->get('SYS_SMTP_OAUTH2_TOKEN_TEST') . '</a>';
+        $formEmailDispatch->addCustomContent(
+            'mail_smtp_oauth2_token_test',
+            $gL10n->get('SYS_SMTP_OAUTH2_TOKEN_TEST'),
+            $html,
+            array('helpTextId' => 'SYS_SMTP_OAUTH2_TOKEN_TEST_DESC')
+        );
+
         $html = '<a class="btn btn-secondary admidio-send-csrf-token" id="send_test_mail" href="javascript:void(0);" data-url="' . SecurityUtils::encodeUrl(ADMIDIO_URL . FOLDER_MODULES . '/preferences.php', array('mode' => 'test_email')) . '" data-csrf-token="' . $gCurrentSession->getCsrfToken() . '">
             <i class="bi bi-envelope-fill"></i>' . $gL10n->get('SYS_SEND_TEST_MAIL') . '</a>';
         $formEmailDispatch->addCustomContent('send_test_email', $gL10n->get('SYS_TEST_MAIL'), $html, array('helpTextId' => $gL10n->get('SYS_TEST_MAIL_DESC', array($gL10n->get('SYS_EMAIL_FUNCTION_TEST', array($gCurrentOrganization->getValue('org_longname')))))));

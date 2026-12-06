@@ -70,6 +70,10 @@ docker run --detach -it --name "Admidio" \
 
 For detailed instructions on using Admidio in a Docker environment, see [README-Docker.md](https://github.com/Admidio/admidio/blob/master/README-Docker.md).
 
+## Mail delivery with OAuth 2.0
+
+Microsoft 365 and Google Workspace require modern authentication for SMTP in many environments. See [docs/mail-oauth2.md](docs/mail-oauth2.md) for app registration, permissions, tenant setup, and troubleshooting.
+
 ## Contributing
 
 There are numerous ways to contribute to Admidio:

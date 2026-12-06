@@ -3,6 +3,7 @@
 namespace Admidio\Infrastructure;
 
 use Admidio\Hooks\Hooks;
+use Admidio\Infrastructure\Service\MailOAuthService;
 use Admidio\Infrastructure\Utils\FileSystemUtils;
 use Admidio\Infrastructure\Utils\PhpIniUtils;
 use Admidio\Infrastructure\Utils\StringUtils;
@@ -118,7 +119,7 @@ class Email extends PHPMailer
      */
     public function __construct()
     {
-        global $gL10n, $gSettingsManager, $gDebug;
+        global $gL10n, $gSettingsManager, $gDebug, $gDb, $gCurrentOrgId;
 
         parent::__construct(true); // enable exceptions in PHPMailer
 
@@ -129,15 +130,34 @@ class Email extends PHPMailer
             $this->isSMTP();
 
             $this->Host = $gSettingsManager->getString('mail_smtp_host');
-            $this->SMTPAuth = $gSettingsManager->getBool('mail_smtp_auth');
             $this->Port = $gSettingsManager->getInt('mail_smtp_port');
             $this->SMTPSecure = $gSettingsManager->getString('mail_smtp_secure');
-            // only set auth type if there is a value, otherwise phpmailer will check all methods automatically
-            if (strlen($gSettingsManager->getString('mail_smtp_authentication_type')) > 0) {
-                $this->AuthType = $gSettingsManager->getString('mail_smtp_authentication_type');
+
+            $authenticationMethod = $gSettingsManager->has('mail_smtp_auth_method')
+                ? $gSettingsManager->getString('mail_smtp_auth_method')
+                : 'password';
+
+            if ($authenticationMethod === 'oauth2') {
+                // OAuth 2.0 always authenticates with XOAUTH2. The mailbox address is the
+                // XOAUTH2 user and the provider supplies the bearer token when PHPMailer
+                // starts the SMTP authentication.
+                $this->SMTPAuth = true;
+                $this->AuthType = 'XOAUTH2';
+                $this->Username = $gSettingsManager->getString('mail_smtp_user');
+                $this->Password = '';
+                $this->setOAuth(new MailOAuthTokenProvider(
+                    MailOAuthService::fromSettings($gDb, (int)$gCurrentOrgId, $gSettingsManager),
+                    $this->Username
+                ));
+            } else {
+                $this->SMTPAuth = $gSettingsManager->getBool('mail_smtp_auth');
+                // only set auth type if there is a value, otherwise phpmailer will check all methods automatically
+                if (strlen($gSettingsManager->getString('mail_smtp_authentication_type')) > 0) {
+                    $this->AuthType = $gSettingsManager->getString('mail_smtp_authentication_type');
+                }
+                $this->Username = $gSettingsManager->getString('mail_smtp_user');
+                $this->Password = $gSettingsManager->getString('mail_smtp_password');
             }
-            $this->Username = $gSettingsManager->getString('mail_smtp_user');
-            $this->Password = $gSettingsManager->getString('mail_smtp_password');
 
             if ($gDebug) {
                 $this->setDebugMode();
@@ -450,6 +470,7 @@ class Email extends PHPMailer
      * emails. If you still use PHP mail() there fill be no debug output. With the parameter
      **$outputGlobalVar** you have the option to put the output in a global variable
      **$GLOBALS['phpmailer_output_debug']**. Otherwise, the output will go to the Admidio log files.
+     OAuth bearer tokens are redacted before the output is logged or shown.
      * @param bool $outputGlobalVar Put the output in a global variable **$GLOBALS['phpmailer_output_debug']**.
      */
     public function setDebugMode(bool $outputGlobalVar = false): void
@@ -460,6 +481,7 @@ class Email extends PHPMailer
 
         if ($outputGlobalVar) {
             $this->Debugoutput = function ($str, $level) {
+                $str = $this->redactDebugOutput((string)$str);
                 if (isset($GLOBALS['phpmailer_output_debug'])) {
                     $GLOBALS['phpmailer_output_debug'] .= $level . ': ' . $str . '<br />';
                 } else {
@@ -467,8 +489,36 @@ class Email extends PHPMailer
                 }
             };
         } else {
-            $this->Debugoutput = $gLogger;
+            $this->Debugoutput = function ($str, $level) use ($gLogger) {
+                $gLogger->debug($this->redactDebugOutput((string)$str));
+            };
         }
+    }
+
+    /**
+     * Remove OAuth bearer tokens from PHPMailer's SMTP debug output.
+     *
+     * PHPMailer logs the XOAUTH2 command together with the base64-encoded access token. When a
+     * token is too long for one SMTP command, PHPMailer sends it in a separate line that contains
+     * only the base64 value. Both forms are redacted so that the test mail dialog and the log file
+     * never contain a reusable token.
+     *
+     * @param string $output One debug line from PHPMailer.
+     * @return string Debug line with OAuth tokens replaced by **[redacted]**.
+     */
+    private function redactDebugOutput(string $output): string
+    {
+        $output = (string)preg_replace(
+            '/(AUTH XOAUTH2|OAuth TOKEN)(\s+)(\S+)/i',
+            '$1$2[redacted]',
+            $output
+        );
+
+        return (string)preg_replace(
+            '/[A-Za-z0-9+\/=_-]{80,}/',
+            '[redacted]',
+            $output
+        );
     }
 
     /**
@@ -651,7 +701,11 @@ class Email extends PHPMailer
      */
     public function sendCopyEmail(): bool
     {
-        global $gL10n, $gCurrentUser, $gValidLogin;
+        global $gL10n, $gCurrentUser, $gValidLogin, $gDisableEmailSending;
+
+        if (isset($gDisableEmailSending) && $gDisableEmailSending) {
+            return true;
+        }
 
         if ($gValidLogin) {
             // remove all recipients
@@ -688,6 +742,7 @@ class Email extends PHPMailer
             // now set the current user as the recipients of the copy mail
             $this->addAddress($gCurrentUser->getValue('EMAIL'), $gCurrentUser->getValue('FIRST_NAME') . ' ' . $gCurrentUser->getValue('LAST_NAME'));
 
+            $this->prepareOAuthToken();
             return $this->send();
         } else {
             return false;
@@ -699,6 +754,8 @@ class Email extends PHPMailer
      * If it's necessary all recipients will be added to BCC and also smaller packages of recipients will be
      * created. So maybe several emails will be sent. Also, a copy to the sender will be sent if the preferences are set.
      * If the Sending Mode is set to "SINGLE" every e-mail will be sent on its own, so there will be sent out a lot of emails.
+     * For XOAUTH2 the access token is obtained before the SMTP connection is opened, so provider
+     * errors remain readable instead of being hidden behind PHPMailer's generic authentication error.
      * @return bool Returns **true** if the email was sent successfully to all recipients.
      *              If at least one email could not be sent, the method will return **false** and an exception
      *              will be thrown with more details about the error.
@@ -727,6 +784,7 @@ class Email extends PHPMailer
         $this->SMTPKeepAlive = true;
 
         try {
+            $this->prepareOAuthToken();
             $this->deliver();
         } catch (\Throwable $exception) {
             Hooks::doActionCatchErrors('email_failed', $this->Subject, $recipientCount, $exception->getMessage());
@@ -740,6 +798,28 @@ class Email extends PHPMailer
         Hooks::doActionCatchErrors('email_sent', $this->Subject, $recipientCount);
 
         return true;
+    }
+
+    /**
+     * Obtain the OAuth access token before PHPMailer opens the SMTP connection.
+     *
+     * PHPMailer wraps an exception from the token provider in a generic SMTP authentication error.
+     * Fetching the token here keeps the specific configuration or provider error and lets PHPMailer
+     * reuse the token from the cache when it authenticates the connection.
+     *
+     * @return void
+     * @throws \Admidio\Infrastructure\Exception If the token configuration is incomplete or the provider request fails.
+     */
+    private function prepareOAuthToken(): void
+    {
+        if ($this->Mailer !== 'smtp' || $this->AuthType !== 'XOAUTH2') {
+            return;
+        }
+
+        $oauthProvider = $this->getOAuth();
+        if ($oauthProvider instanceof MailOAuthTokenProvider) {
+            $oauthProvider->getOauth64();
+        }
     }
 
     /**

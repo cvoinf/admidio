@@ -29,6 +29,35 @@ class Preferences extends Entity
     {
         parent::__construct($database, TBL_PREFERENCES, 'prf');
     }
+
+    /**
+     * Set a new value for a column of the preference table.
+     *
+     * The OAuth client secret is an opaque value that is never rendered back into an HTML form.
+     * The generic entity sanitizer removes HTML tags and decodes HTML entities, which could alter
+     * a secret that contains such characters. Only this preference therefore bypasses the
+     * sanitizer; other sensitive values stay sanitized because some of them are rendered into
+     * password fields. The canonical preference validation still runs before the value reaches
+     * this entity for web and import paths.
+     *
+     * @param string $columnName The name of the database column whose value should get a new value.
+     * @param mixed $newValue The new value that should be stored in the database field.
+     * @param bool $checkValue The value will be checked if it's valid. If set to **false** than the value will not be checked.
+     * @return bool Returns **true** if the value is stored in the current object and **false** if a check failed.
+     * @throws Exception If the column does not exist in the preference table.
+     */
+    public function setValue(string $columnName, mixed $newValue, bool $checkValue = true): bool
+    {
+        if ($columnName === 'prf_value') {
+            $preferenceName = (string)$this->getValue('prf_name', 'database');
+            if ($preferenceName === 'mail_smtp_oauth2_client_secret') {
+                return parent::setValue($columnName, $newValue, false);
+            }
+        }
+
+        return parent::setValue($columnName, $newValue, $checkValue);
+    }
+
     /**
      * Logs creation of the DB record -> For preferences, no need to log anything as
      * the actual value change from NULL to something will be logged as a modification

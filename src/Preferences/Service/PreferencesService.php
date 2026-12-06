@@ -12,6 +12,8 @@ use Admidio\Infrastructure\Utils\SecurityUtils;
 use Admidio\Infrastructure\Utils\StringUtils;
 use Admidio\Infrastructure\Entity\Text;
 use Admidio\Infrastructure\Email;
+use Admidio\Infrastructure\Service\MailOAuthService;
+use Admidio\Infrastructure\Service\MailOAuthTokenService;
 use Admidio\Organizations\Entity\Organization;
 use Admidio\Preferences\ValueObject\SettingsManager;
 use Admidio\SSO\Service\OIDCService;
@@ -32,6 +34,24 @@ class PreferencesService
 {
     private const CONFIG_DOCUMENT_SCHEMA = 'admidio-preferences';
     private const CONFIG_DOCUMENT_VERSION = 1;
+
+    /**
+     * Preferences that define the SMTP OAuth connection. A change to one of them makes the
+     * stored refresh and access tokens invalid, so they are removed after the new values are saved.
+     */
+    private const MAIL_OAUTH_SETTINGS = array(
+        'mail_smtp_auth_method',
+        'mail_smtp_user',
+        'mail_smtp_oauth2_provider',
+        'mail_smtp_oauth2_grant_type',
+        'mail_smtp_oauth2_tenant',
+        'mail_smtp_oauth2_client_id',
+        'mail_smtp_oauth2_client_secret',
+        'mail_smtp_oauth2_token_endpoint',
+        'mail_smtp_oauth2_authorization_endpoint',
+        'mail_smtp_oauth2_scope',
+        'mail_smtp_oauth2_allow_private_network'
+    );
 
     /** The automatic check for a new release runs at most twice a day. */
     public const UPDATE_CHECK_INTERVAL_SECONDS = 43200;
@@ -359,6 +379,11 @@ class PreferencesService
 
     /**
      * Save all form data of the panel to the database.
+     *
+     * The email dispatch panel treats an empty OAuth client secret as "keep the stored secret";
+     * the remove checkbox clears it explicitly. Changes to the OAuth connection settings also
+     * clear the stored refresh and access tokens after the new settings have been saved.
+     *
      * @param string $panel Name of the panel for which the data should be saved.
      * @param array $formData All form data of the panel.
      * @return void
@@ -371,6 +396,10 @@ class PreferencesService
         // check form field input and sanitized it from malicious content
         $preferencesForm = $gCurrentSession->getFormObject($formData['adm_csrf_token']);
         $formValues = $preferencesForm->validate($formData);
+
+        // OAuth tokens belong to the previous configuration. If the mail settings change, the
+        // stored tokens are cleared after the new settings have been saved.
+        $clearMailOAuthTokens = false;
 
         // Adapt presentation-specific values before canonical preference validation.
         switch ($panel) {
@@ -392,6 +421,61 @@ class PreferencesService
                         $formData['photo_ecard_template']
                     );
                 }
+                break;
+
+            case 'email_dispatch':
+                // The client secret is never rendered back into the form. An empty field keeps
+                // the stored secret; the remove checkbox explicitly clears it.
+                $removeClientSecret = !empty($formValues['mail_smtp_oauth2_client_secret_remove']);
+                if ($removeClientSecret) {
+                    $formValues['mail_smtp_oauth2_client_secret'] = '';
+                } elseif (trim((string) ($formValues['mail_smtp_oauth2_client_secret'] ?? '')) === '') {
+                    unset($formValues['mail_smtp_oauth2_client_secret']);
+                }
+                unset($formValues['mail_smtp_oauth2_client_secret_remove']);
+
+                $authenticationMethod = (string) ($formValues['mail_smtp_auth_method'] ?? 'password');
+                $oauthProvider = (string) ($formValues['mail_smtp_oauth2_provider'] ?? '');
+
+                // The endpoint and scope overrides are only exposed for the generic provider.
+                // Clearing them for the presets prevents a hidden value from a previous
+                // configuration from overriding the Microsoft 365 or Google endpoints.
+                if ($authenticationMethod === 'oauth2' && $oauthProvider !== MailOAuthService::PROVIDER_GENERIC) {
+                    $formValues['mail_smtp_oauth2_token_endpoint'] = '';
+                    $formValues['mail_smtp_oauth2_authorization_endpoint'] = '';
+                    $formValues['mail_smtp_oauth2_scope'] = '';
+                    $formValues['mail_smtp_oauth2_allow_private_network'] = '0';
+                }
+
+                // A changed OAuth configuration invalidates the stored refresh token and the
+                // cached access token. Compare all connection-defining settings, including the
+                // switch away from OAuth.
+                $oauthSettingNames = self::MAIL_OAUTH_SETTINGS;
+                foreach ($oauthSettingNames as $oauthSettingName) {
+                    if (!array_key_exists($oauthSettingName, $formValues)
+                        || !$gSettingsManager->has($oauthSettingName)) {
+                        continue;
+                    }
+                    if ((string) $formValues[$oauthSettingName] !== (string) $gSettingsManager->get($oauthSettingName)) {
+                        $clearMailOAuthTokens = true;
+                        break;
+                    }
+                }
+
+                if ($authenticationMethod !== 'oauth2') {
+                    // Keep the stored OAuth configuration, but do not validate or persist the
+                    // hidden fields while password authentication is active.
+                    foreach ($oauthSettingNames as $oauthSettingName) {
+                        if (!in_array($oauthSettingName, array('mail_smtp_auth_method', 'mail_smtp_user'), true)) {
+                            unset($formValues[$oauthSettingName]);
+                        }
+                    }
+                    if ($removeClientSecret) {
+                        $formValues['mail_smtp_oauth2_client_secret'] = '';
+                    }
+                }
+
+                $this->validateMailSettings($formValues, $removeClientSecret);
                 break;
 
             case 'changelog':
@@ -528,6 +612,10 @@ class PreferencesService
             $this->persistCorePreferences(PreferenceDefinitions::normalizeValues($corePreferences));
         }
 
+        if ($clearMailOAuthTokens) {
+            (new MailOAuthTokenService($gDb))->clear((int)$gCurrentOrgId);
+        }
+
         // clean up
         $gCurrentSession->reloadAllSessions();
     }
@@ -604,12 +692,23 @@ class PreferencesService
     /**
      * Validate and persist one administrator-editable organization preference.
      *
+     * Changing an SMTP OAuth connection setting removes the stored tokens, so the next mail
+     * request cannot continue with credentials that belong to the previous configuration.
+     *
      * @throws Exception
      */
     public function setEditablePreference(string $name, mixed $value): string
     {
+        global $gCurrentOrgId, $gDb, $gSettingsManager;
+
         $normalized = PreferenceDefinitions::normalize($name, $value);
+        $clearMailOAuthTokens = in_array($name, self::MAIL_OAUTH_SETTINGS, true)
+            && (!$gSettingsManager->has($name) || (string)$gSettingsManager->get($name) !== $normalized);
+
         $this->persistCorePreferences(array($name => $normalized));
+        if ($clearMailOAuthTokens) {
+            (new MailOAuthTokenService($gDb))->clear((int)$gCurrentOrgId);
+        }
         return $normalized;
     }
 
@@ -687,14 +786,31 @@ class PreferencesService
     /**
      * Validate and atomically import a versioned configuration document.
      *
+     * If the document changes the SMTP OAuth connection, the stored tokens are removed after the
+     * import so that the next mail request cannot use credentials from the previous configuration.
+     *
      * @param array<string,mixed> $document
      * @return array<string,string> Normalized values that were applied.
      * @throws Exception
      */
     public function importConfiguration(array $document, bool $includeSecrets = false): array
     {
+        global $gCurrentOrgId, $gDb, $gSettingsManager;
+
         $normalized = $this->validateConfigurationImport($document, $includeSecrets);
+        $clearMailOAuthTokens = false;
+        foreach (array_intersect(array_keys($normalized), self::MAIL_OAUTH_SETTINGS) as $oauthSettingName) {
+            if (!$gSettingsManager->has($oauthSettingName)
+                || (string)$gSettingsManager->get($oauthSettingName) !== $normalized[$oauthSettingName]) {
+                $clearMailOAuthTokens = true;
+                break;
+            }
+        }
+
         $this->persistCorePreferences($normalized);
+        if ($clearMailOAuthTokens) {
+            (new MailOAuthTokenService($gDb))->clear((int)$gCurrentOrgId);
+        }
         return $normalized;
     }
 
@@ -909,6 +1025,115 @@ class PreferencesService
         }
 
         return $directory;
+    }
+
+    /**
+     * Validate the SMTP OAuth settings of the email dispatch panel.
+     *
+     * The password flow is not validated here because its fields keep their existing behavior.
+     * The OAuth flow is validated conditionally: the selected provider and grant type decide
+     * which tenant, endpoint, and secret values are required.
+     *
+     * @param array $formValues Validated values of the email dispatch form.
+     * @param bool $clientSecretWasRemoved True if the administrator explicitly removed the stored client secret.
+     * @return void
+     * @throws Exception If the selected OAuth configuration is incomplete or unsupported.
+     */
+    private function validateMailSettings(array $formValues, bool $clientSecretWasRemoved = false): void
+    {
+        global $gSettingsManager;
+
+        $authenticationMethod = (string) ($formValues['mail_smtp_auth_method'] ?? 'password');
+        if ($authenticationMethod !== 'oauth2') {
+            return;
+        }
+
+        if (trim((string) ($formValues['mail_smtp_user'] ?? '')) === '') {
+            throw new Exception('SYS_SMTP_OAUTH2_USER_MISSING');
+        }
+
+        $provider = (string) ($formValues['mail_smtp_oauth2_provider'] ?? '');
+        if (!in_array($provider, array(
+            MailOAuthService::PROVIDER_MICROSOFT,
+            MailOAuthService::PROVIDER_GOOGLE,
+            MailOAuthService::PROVIDER_GENERIC
+        ), true)) {
+            throw new Exception('SYS_SMTP_OAUTH2_UNSUPPORTED_PROVIDER');
+        }
+
+        $grantType = (string) ($formValues['mail_smtp_oauth2_grant_type'] ?? '');
+        if (!in_array($grantType, array(
+            MailOAuthService::GRANT_AUTHORIZATION_CODE,
+            MailOAuthService::GRANT_CLIENT_CREDENTIALS
+        ), true)) {
+            throw new Exception('SYS_SMTP_OAUTH2_UNSUPPORTED_GRANT');
+        }
+        if ($grantType === MailOAuthService::GRANT_CLIENT_CREDENTIALS
+            && !MailOAuthService::supportsClientCredentials($provider)) {
+            throw new Exception('SYS_SMTP_OAUTH2_UNSUPPORTED_GRANT');
+        }
+
+        $clientId = trim((string) ($formValues['mail_smtp_oauth2_client_id'] ?? ''));
+        if ($clientId === '') {
+            throw new Exception('SYS_SMTP_OAUTH2_CLIENT_ID_MISSING');
+        }
+
+        $clientSecret = (string) ($formValues['mail_smtp_oauth2_client_secret'] ?? '');
+        if ($clientSecretWasRemoved) {
+            throw new Exception('SYS_SMTP_OAUTH2_CLIENT_SECRET_MISSING');
+        }
+        if (trim($clientSecret) === '') {
+            $storedClientSecret = $gSettingsManager->has('mail_smtp_oauth2_client_secret')
+                ? $gSettingsManager->getString('mail_smtp_oauth2_client_secret')
+                : '';
+            $storedClientId = $gSettingsManager->has('mail_smtp_oauth2_client_id')
+                ? trim($gSettingsManager->getString('mail_smtp_oauth2_client_id'))
+                : '';
+            if (trim($storedClientSecret) === '' || $clientId !== $storedClientId) {
+                // A stored secret belongs to the previously stored client ID.
+                throw new Exception('SYS_SMTP_OAUTH2_CLIENT_SECRET_MISSING');
+            }
+        }
+
+        $allowPrivateNetwork = !empty($formValues['mail_smtp_oauth2_allow_private_network']);
+        foreach (array('mail_smtp_oauth2_token_endpoint', 'mail_smtp_oauth2_authorization_endpoint') as $endpointSetting) {
+            $endpoint = trim((string) ($formValues[$endpointSetting] ?? ''));
+            if ($endpoint === '') {
+                continue;
+            }
+            if (filter_var($endpoint, FILTER_VALIDATE_URL) === false) {
+                throw new Exception('SYS_SMTP_OAUTH2_ENDPOINT_INVALID');
+            }
+            $parts = parse_url($endpoint);
+            if ($parts === false
+                || !isset($parts['scheme'], $parts['host'])
+                || isset($parts['user'])
+                || isset($parts['pass'])
+                || isset($parts['fragment'])) {
+                throw new Exception('SYS_SMTP_OAUTH2_ENDPOINT_INVALID');
+            }
+            $scheme = strtolower((string) $parts['scheme']);
+            if (!in_array($scheme, $allowPrivateNetwork ? array('https', 'http') : array('https'), true)) {
+                throw new Exception('SYS_SMTP_OAUTH2_ENDPOINT_INVALID');
+            }
+        }
+
+        $tenant = trim((string) ($formValues['mail_smtp_oauth2_tenant'] ?? ''));
+        if ($provider === MailOAuthService::PROVIDER_MICROSOFT
+            && $grantType === MailOAuthService::GRANT_CLIENT_CREDENTIALS
+            && ($tenant === '' || in_array(strtolower($tenant), array('common', 'organizations', 'consumers'), true))) {
+            throw new Exception('SYS_SMTP_OAUTH2_TENANT_REQUIRED');
+        }
+
+        if ($provider === MailOAuthService::PROVIDER_GENERIC) {
+            if (trim((string) ($formValues['mail_smtp_oauth2_token_endpoint'] ?? '')) === '') {
+                throw new Exception('SYS_SMTP_OAUTH2_TOKEN_ENDPOINT_MISSING');
+            }
+            if ($grantType === MailOAuthService::GRANT_AUTHORIZATION_CODE
+                && trim((string) ($formValues['mail_smtp_oauth2_authorization_endpoint'] ?? '')) === '') {
+                throw new Exception('SYS_SMTP_OAUTH2_AUTHORIZATION_ENDPOINT_MISSING');
+            }
+        }
     }
 
     /**

@@ -111,6 +111,9 @@ class ChangelogService {
         'auto_login', 'id', 'log_changes',
         // Column changes are logged as one readable change of their category report.
         'category_report_columns',
+        // The SMTP OAuth tokens are written and refreshed by the mail transport itself, never
+        // edited by a person, so they carry no audit value.
+        'mail_oauth_tokens',
         'messages', 'messages_attachments', 'messages_content', 'messages_recipients',
         // SSO runtime bookkeeping: tokens and session/logout state are written and expired by the
         // OIDC/SAML flows themselves, never edited by a person, so they carry no audit value.

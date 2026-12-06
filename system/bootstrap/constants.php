@@ -129,6 +129,7 @@ const TBL_LINKS = TABLE_PREFIX . '_links';
 const TBL_LIST_COLUMNS = TABLE_PREFIX . '_list_columns';
 const TBL_LISTS = TABLE_PREFIX . '_lists';
 const TBL_LOG_CHANGES = TABLE_PREFIX . '_log_changes';
+const TBL_MAIL_OAUTH_TOKENS = TABLE_PREFIX . '_mail_oauth_tokens';
 const TBL_MEMBERS = TABLE_PREFIX . '_members';
 const TBL_MENU = TABLE_PREFIX . '_menu';
 const TBL_MESSAGES = TABLE_PREFIX . '_messages';

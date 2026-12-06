@@ -237,15 +237,11 @@ class EventSaveService
         $reminderDaysChanged = array_key_exists('dat_reminder_days', $formValues)
             && (int) $formValues['dat_reminder_days'] !== $originalReminderDays;
         $recurrenceRule = $isExistingRecurringEvent && !$isSeriesUpdate ? null : $this->createEventRecurrenceRuleFromFormValues($formValues, $startDateTime);
-        $recurrenceRuleChanged = false;
-        if ($isSeriesUpdate && $seriesRecurrenceId > 0 && $recurrenceRule !== null) {
-            $recurrenceRepository = new EventRecurrenceRepository($gDb);
-            $oldRecurrence = $recurrenceRepository->readById($seriesRecurrenceId);
-            if ($oldRecurrence !== null) {
-                $recurrenceRuleChanged = $recurrenceRepository->toRule($oldRecurrence)->toRRule()
-                    !== $recurrenceRule->toRRule();
-            }
-        }
+        // Snapshot the reminder state before a series update. Afterwards only the occurrences
+        // whose start or reminder days really changed are reset.
+        $seriesReminderSnapshots = ($isSeriesUpdate && $seriesRecurrenceId > 0)
+            ? $this->getSeriesReminderSnapshots($seriesRecurrenceId)
+            : array();
         $recurrenceOccurrences = array();
         $eventTimezone = $gTimezone;
         $deadlineOffsetSeconds = null;
@@ -366,8 +362,8 @@ class EventSaveService
                 $user
             );
 
-            if (($beginChanged || $reminderDaysChanged || $recurrenceRuleChanged) && $seriesRecurrenceId > 0) {
-                (new EventReminderRepository($gDb))->resetForSeries($seriesRecurrenceId);
+            if ($seriesRecurrenceId > 0) {
+                $this->resetMovedSeriesReminders($seriesRecurrenceId, $seriesReminderSnapshots);
             }
 
             return $event;
@@ -398,7 +394,11 @@ class EventSaveService
                 $event->sendNotification();
             });
 
-            if (($beginChanged || $reminderDaysChanged) && $eventUUID !== '') {
+            if (($beginChanged || $reminderDaysChanged) && $eventUUID !== ''
+                && $this->isReminderResetRelevant(
+                    (string) $event->getValue('dat_begin', 'Y-m-d H:i:s'),
+                    (int) $event->getValue('dat_reminder_days')
+                )) {
                 (new EventReminderRepository($gDb))->resetForEvent((int) $event->getValue('dat_id'));
             }
         }
@@ -1084,5 +1084,96 @@ class EventSaveService
         $recurrence->save();
 
         $gDb->endTransaction();
+    }
+
+    /**
+     * Remember which events of a series already have a reminder timestamp.
+     *
+     * @param int $recurrenceId Recurrence id.
+     * @return array<int,array{dat_begin:string,dat_reminder_days:int}>
+     * @throws Exception
+     */
+    private function getSeriesReminderSnapshots(int $recurrenceId): array
+    {
+        $rows = $this->database->queryPrepared(
+            'SELECT dat_id, dat_begin, dat_reminder_days
+               FROM ' . TBL_EVENTS . '
+              WHERE dat_evr_id = ?
+                AND dat_reminder_sent IS NOT NULL',
+            array($recurrenceId)
+        )->fetchAll();
+
+        $snapshots = array();
+        foreach ($rows as $row) {
+            $snapshots[(int) $row['dat_id']] = array(
+                'dat_begin' => (string) $row['dat_begin'],
+                'dat_reminder_days' => (int) $row['dat_reminder_days']
+            );
+        }
+
+        return $snapshots;
+    }
+
+    /**
+     * Reset reminder state only for series occurrences whose start or reminder days changed.
+     *
+     * @param int $recurrenceId Recurrence id.
+     * @param array<int,array{dat_begin:string,dat_reminder_days:int}> $snapshots State before the update.
+     * @throws Exception
+     */
+    private function resetMovedSeriesReminders(int $recurrenceId, array $snapshots): void
+    {
+        if (count($snapshots) === 0) {
+            return;
+        }
+
+        $rows = $this->database->queryPrepared(
+            'SELECT dat_id, dat_begin, dat_reminder_days
+               FROM ' . TBL_EVENTS . '
+              WHERE dat_evr_id = ?',
+            array($recurrenceId)
+        )->fetchAll();
+
+        $repository = new EventReminderRepository($this->database);
+        foreach ($rows as $row) {
+            $eventId = (int) $row['dat_id'];
+            if (!isset($snapshots[$eventId])) {
+                continue;
+            }
+
+            $old = $snapshots[$eventId];
+            $newBegin = (string) $row['dat_begin'];
+            $newDays = (int) $row['dat_reminder_days'];
+            $beginChanged = (new DateTimeImmutable($old['dat_begin']))->format('Y-m-d H:i')
+                !== (new DateTimeImmutable($newBegin))->format('Y-m-d H:i');
+            $daysChanged = $old['dat_reminder_days'] !== $newDays;
+
+            if (($beginChanged || $daysChanged) && $this->isReminderResetRelevant($newBegin, $newDays)) {
+                $repository->resetForEvent($eventId);
+            }
+        }
+    }
+
+    /**
+     * Whether a changed start or reminder period can still produce a reminder.
+     *
+     * A change that would place the reminder day in the past must not trigger a second mail.
+     *
+     * @param string $begin Event start.
+     * @param int $reminderDays New reminder days.
+     * @return bool
+     */
+    private function isReminderResetRelevant(string $begin, int $reminderDays): bool
+    {
+        if ($reminderDays <= 0) {
+            // Disabling the reminder should not leave an old timestamp behind.
+            return true;
+        }
+
+        $reminderDate = (new DateTimeImmutable($begin))
+            ->modify('-' . $reminderDays . ' days')
+            ->format('Y-m-d');
+
+        return $reminderDate >= DATE_NOW;
     }
 }

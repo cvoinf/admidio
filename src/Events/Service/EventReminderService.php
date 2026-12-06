@@ -41,6 +41,9 @@ class EventReminderService
     private Database $database;
     private EventReminderRepository $repository;
 
+    /**
+     * @param Database $database Database connection of the current organization.
+     */
     public function __construct(Database $database)
     {
         $this->database = $database;
@@ -81,6 +84,14 @@ class EventReminderService
             if ($lock === null) {
                 return null;
             }
+
+            // mayBeDue() reads the possibly session-cached value. Re-read the database after the
+            // lock so a run that another process completed meanwhile does not do the work again.
+            $lastRun = $this->readPreference(self::SETTING);
+            if ($lastRun !== false && (string) $lastRun >= $today) {
+                $this->unlock($lock);
+                return null;
+            }
         }
 
         try {
@@ -90,6 +101,8 @@ class EventReminderService
             $budgetReached = false;
             $sent = 0;
             $failed = 0;
+            $skipped = 0;
+            $retryableFailure = false;
             $processedEvents = 0;
 
             foreach ($eventIds as $eventId) {
@@ -97,6 +110,10 @@ class EventReminderService
                     $budgetReached = true;
                     break;
                 }
+
+                $claimedAt = null;
+                $sentForEvent = 0;
+                $failedForEvent = 0;
 
                 try {
                     $event = new Event($this->database, $eventId);
@@ -122,6 +139,8 @@ class EventReminderService
                             $dryRunMail = new SystemMail($this->database);
                             if ($dryRunMail->addRecipientsByUser((string) $recipient['usr_uuid']) > 0) {
                                 $sent++;
+                            } else {
+                                $skipped++;
                             }
                         }
                         continue;
@@ -129,22 +148,29 @@ class EventReminderService
 
                     $claimedAt = DATETIME_NOW;
                     if (!$this->repository->claimEvent($eventId, $claimedAt)) {
+                        $claimedAt = null;
                         continue;
                     }
 
-                    $sentForEvent = 0;
                     foreach ($recipients as $recipient) {
                         $userId = (int) $recipient['usr_id'];
 
                         try {
-                            if (!$this->sendReminder($event, $userId, (string) $recipient['usr_uuid'])) {
+                            $result = $this->sendReminder($event, $userId, (string) $recipient['usr_uuid']);
+                            if ($result === null) {
+                                $skipped++;
+                                continue;
+                            }
+                            if ($result === false) {
                                 $failed++;
+                                $failedForEvent++;
                                 continue;
                             }
                             $sent++;
                             $sentForEvent++;
                         } catch (Throwable $exception) {
                             $failed++;
+                            $failedForEvent++;
                             $this->logError(
                                 'Could not send event reminder for event ID ' . $eventId
                                 . ' to user ID ' . $userId . ': ' . $exception->getMessage()
@@ -152,12 +178,21 @@ class EventReminderService
                         }
                     }
 
-                    // If no mail left the server, release the claim so a later run can retry the
-                    // event. A partially delivered event keeps its claim to avoid duplicate mails.
-                    if ($sentForEvent === 0) {
+                    // A total failure can be retried. A partially delivered event keeps its claim
+                    // to avoid duplicate mails for the recipients that already received one.
+                    if ($sentForEvent === 0 && $failedForEvent > 0) {
                         $this->repository->releaseEvent($eventId, $claimedAt);
+                        $retryableFailure = true;
                     }
                 } catch (Throwable $exception) {
+                    if ($claimedAt !== null && $sentForEvent === 0) {
+                        try {
+                            $this->repository->releaseEvent($eventId, $claimedAt);
+                            $retryableFailure = true;
+                        } catch (Throwable) {
+                            // The next run simply sees the still claimed event.
+                        }
+                    }
                     $failed++;
                     $this->logError(
                         'Error processing event reminder for event ID ' . $eventId . ': ' . $exception->getMessage()
@@ -166,7 +201,7 @@ class EventReminderService
             }
 
             if (!$dryRun) {
-                if ($budgetReached || $failed > 0) {
+                if ($budgetReached || $retryableFailure) {
                     // Leave the day unfinished and let the request route or a later cron run retry.
                     try {
                         $this->replacePreference(
@@ -188,6 +223,9 @@ class EventReminderService
 
             $summary = ($dryRun ? 'Would send ' : 'Sent ') . $sent . ' reminder(s) for '
                 . $processedEvents . ' event(s).';
+            if ($skipped > 0) {
+                $summary .= ' ' . $skipped . ' skipped.';
+            }
             if ($failed > 0) {
                 $summary .= ' ' . $failed . ' failed.';
             }
@@ -220,6 +258,9 @@ class EventReminderService
      * Whether today may still be due, judged by the settings of this request alone - cheap enough
      * for every request. The settings of a session may be cached; only a value that is today
      * already is conclusive, so true does not mean that a run will do anything.
+     *
+     * @param string|null $today Day to check, defaults to today.
+     * @return bool Whether a run may have work to do.
      */
     public static function mayBeDue(?string $today = null): bool
     {
@@ -238,6 +279,8 @@ class EventReminderService
 
     /**
      * Run the due check for the request route and never let a failure reach the request.
+     *
+     * @param Database $db Database connection of the current organization.
      */
     public static function runIfDueSilently(Database $db): void
     {
@@ -260,16 +303,20 @@ class EventReminderService
      * SYSMAIL_EVENT_REMINDER. Event-specific values are passed as named placeholders, so an
      * administrator can move or remove them in the custom text without changing code.
      *
+     * @param Event $event Event whose data is inserted.
+     * @param int $userId User ID.
+     * @param string $userUuid User UUID used to resolve all valid addresses.
+     * @return bool|null true if sent, false on a mail failure, null if the user has no deliverable address.
      * @throws Throwable
      */
-    private function sendReminder(Event $event, int $userId, string $userUuid): bool
+    private function sendReminder(Event $event, int $userId, string $userUuid): ?bool
     {
         global $gL10n, $gProfileFields, $gSettingsManager, $gTimezone;
 
         $user = new User($this->database, $gProfileFields, $userId);
         $mail = new SystemMail($this->database);
         if ($mail->addRecipientsByUser($userUuid) === 0) {
-            return false;
+            return null;
         }
 
         $eventUrl = ADMIDIO_URL . FOLDER_MODULES . '/events.php?dat_uuid=' . $event->getValue('dat_uuid');
@@ -309,25 +356,19 @@ class EventReminderService
         $eventPeriod = $event->getDateTimePeriod();
         $eventTimezone = $gTimezone ?: date_default_timezone_get();
 
-        if ($htmlMail) {
-            $eventName = htmlspecialchars($eventName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-            $eventPeriod = htmlspecialchars($eventPeriod, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-            $calendar = htmlspecialchars($calendar, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-            $location = htmlspecialchars($location, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-            $room = htmlspecialchars($room, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-            $eventTimezone = htmlspecialchars($eventTimezone, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        }
-
-        $safeEventUrl = htmlspecialchars($eventUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        // Values are passed as plain text. SystemMail escapes them for HTML bodies and keeps the
+        // subject free of HTML entities.
         $mail->setCustomVariable('event_name', $eventName);
         $mail->setCustomVariable('event_period', $eventPeriod);
         $mail->setCustomVariable('event_calendar', $calendar);
         $mail->setCustomVariable('event_location', $location);
         $mail->setCustomVariable('event_room', $room);
         $mail->setCustomVariable('event_timezone', $eventTimezone);
+        $safeEventUrl = htmlspecialchars($eventUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $mail->setCustomVariable(
             'event_url',
-            $htmlMail ? '<a href="' . $safeEventUrl . '">' . $safeEventUrl . '</a>' : $eventUrl
+            $htmlMail ? '<a href="' . $safeEventUrl . '">' . $safeEventUrl . '</a>' : $eventUrl,
+            $htmlMail
         );
 
         if ($htmlMail) {
@@ -339,6 +380,10 @@ class EventReminderService
 
     /**
      * The value of a lock: the time until which it holds, and a mark that tells the locks apart.
+     *
+     * @param int $until Unix timestamp until which the lock is held.
+     * @param string $mark Marker that distinguishes a working lock from a retry delay.
+     * @return string
      */
     private static function lockValue(int $until, string $mark): string
     {
@@ -382,6 +427,7 @@ class EventReminderService
     /**
      * Release the lock, unless another run took it over in the meantime.
      *
+     * @param string $lock Lock value returned by lock().
      * @throws Throwable
      */
     private function unlock(string $lock): void
@@ -393,6 +439,7 @@ class EventReminderService
      * The value of a preference of the current organization, read from the database and not from
      * the settings of the session, or false if there is none.
      *
+     * @param string $name Preference name.
      * @return string|false
      * @throws Throwable
      */
@@ -412,6 +459,10 @@ class EventReminderService
      * Change a preference of the current organization from $expected to $value, but only if it
      * still has the value $expected.
      *
+     * @param string $name Preference name.
+     * @param string $expected Value the preference must still have.
+     * @param string $value New value.
+     * @return bool Whether the preference was changed.
      * @throws Throwable
      */
     private function replacePreference(string $name, string $expected, string $value): bool
@@ -425,6 +476,9 @@ class EventReminderService
         )->rowCount() === 1;
     }
 
+    /**
+     * @param string $message Error message.
+     */
     private function logError(string $message): void
     {
         global $gLogger;

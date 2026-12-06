@@ -201,6 +201,45 @@ class SystemMailTemplateModeTest extends DatabaseTestCase
         $this->assertStringContainsString('https://example.org/events/42', $body);
     }
 
+    public function testHtmlSystemMailEscapesValuesAndKeepsSubjectAsText(): void
+    {
+        $name = 'SYSMAIL_EVENT_REMINDER';
+        $text = $this->template($name);
+        $text->setSystemMailTemplate(false, "#subject# #event_name# & #user_first_name#\n#content# #user_first_name#|#event_name#|#event_url#");
+        $text->save();
+
+        $userId = (int) $this->getDatabase()->queryPrepared(
+            "SELECT usr_id FROM " . TBL_USERS . " WHERE usr_login_name = 'admin'"
+        )->fetchColumn();
+        $firstNameFieldId = (int) $this->getDatabase()->queryPrepared(
+            'SELECT usf_id FROM ' . TBL_USER_FIELDS . ' WHERE usf_name_intern = ?',
+            ['FIRST_NAME']
+        )->fetchColumn();
+        $this->getDatabase()->queryPrepared(
+            'UPDATE ' . TBL_USER_DATA . ' SET usd_value = ? WHERE usd_usr_id = ? AND usd_usf_id = ?',
+            ['<a href="https://example.org">Click</a>', $userId, $firstNameFieldId]
+        );
+        $user = new User($this->getDatabase(), $GLOBALS['gProfileFields'], $userId);
+
+        $mail = new SystemMail($this->getDatabase());
+        $mail->setHtmlMail();
+        $mail->setCustomVariable('event_name', 'Tom & #content# Jerry');
+        $mail->setCustomVariable('event_url', '<a href="https://example.org/events/42">Event</a>', true);
+        $body = $mail->getMailText($name, $user);
+
+        $this->assertStringContainsString('&lt;a href=&quot;https://example.org&quot;&gt;Click&lt;/a&gt;', $body);
+        $this->assertStringContainsString('Tom &amp; #content# Jerry', $body);
+        $this->assertStringContainsString('<a href="https://example.org/events/42">Event</a>', $body);
+
+        $headerProperty = new \ReflectionProperty(SystemMail::class, 'smMailHeader');
+        $headerProperty->setAccessible(true);
+        $header = (string) $headerProperty->getValue($mail);
+        $this->assertStringContainsString('Tom & #content# Jerry', $header);
+        $this->assertStringContainsString('Click', $header);
+        $this->assertStringNotContainsString('&amp;', $header);
+        $this->assertStringNotContainsString('<a href', $header);
+    }
+
     public function testUpgradeCopiesExistingCustomTemplatesButNotDefaultIds(): void
     {
         $name = 'SYSMAIL_PASSWORD_RESET';

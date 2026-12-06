@@ -886,6 +886,7 @@
   <string name="SYS_EVENT_PARTICIPATION_INVITED">Invited</string>
   <string name="SYS_EVENT_PARTICIPATION_TENTATIVE">I may take part</string>
   <string name="SYS_EVENT_REGISTRATION">Registration</string>
+  <string name="SYS_EVENT_REMINDER_AT_MOST_ONCE">Delivery is at most once per event. If sending fails after at least one mail was delivered, the remaining recipients are not retried.</string>
   <string name="SYS_EVENT_REMINDER_DAYS">Days before event for reminder email</string>
   <string name="SYS_EVENT_REMINDER_DAYS_DESC">Number of days before the event when members who have not confirmed or declined yet receive a reminder email. Set to 0 to disable reminder emails for this event.</string>
   <string name="SYS_EVENT_REMINDER_DAYS_PREFERENCE">Default reminder days for new events</string>

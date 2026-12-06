@@ -3447,7 +3447,8 @@ class PreferencesPresenter extends PagePresenter
                     . '<strong>#event_room#</strong> - ' . $gL10n->get('SYS_ROOM') . '<br />'
                     . '<strong>#event_timezone#</strong> - ' . $gL10n->get('ORG_TIMEZONE') . '<br />'
                     . '<strong>#event_url#</strong> - ' . $gL10n->get('SYS_URL') . '<br />'
-                    . $gL10n->get('SYS_EVENT_REMINDER_MAIL_INDIVIDUAL');
+                    . $gL10n->get('SYS_EVENT_REMINDER_MAIL_INDIVIDUAL') . '<br />'
+                    . $gL10n->get('SYS_EVENT_REMINDER_AT_MOST_ONCE');
             }
             $formSystemNotifications->addMultilineTextInput($name, $label, $customText, 7, $options);
             $formSystemNotifications->addMultilineTextInput($name . '_DEFAULT', $label, $defaultText->getValue('txt_text'), 7,

@@ -7321,6 +7321,10 @@ final class CoreTasks
      *
      * This command is optional: the same work runs as the maintenance job "event-reminders" and on
      * the request_finished hook. It exists for manual runs and support.
+     *
+     * @param array<int,mixed> $arguments CLI arguments, currently unused.
+     * @param array<string,mixed> $options CLI options, including --dry-run.
+     * @return int Exit code.
      */
     public static function eventSendReminders(array $arguments, array $options): int
     {

@@ -883,6 +883,7 @@
   <string name="SYS_EVENT_PARTICIPATION_INVITED">Eingeladen</string>
   <string name="SYS_EVENT_PARTICIPATION_TENTATIVE">Unter Vorbehalt</string>
   <string name="SYS_EVENT_REGISTRATION">Anmeldung</string>
+  <string name="SYS_EVENT_REMINDER_AT_MOST_ONCE">Die Zustellung erfolgt höchstens einmal pro Veranstaltung. Wenn der Versand nach mindestens einer erfolgreich zugestellten Mail fehlschlägt, werden die restlichen Empfänger nicht erneut benachrichtigt.</string>
   <string name="SYS_EVENT_REMINDER_DAYS">Tage vor Veranstaltung für Erinnerungsmail</string>
   <string name="SYS_EVENT_REMINDER_DAYS_DESC">Anzahl der Tage vor der Veranstaltung, an denen Mitglieder, die noch nicht zu- oder abgesagt haben, eine Erinnerungsmail erhalten. Setzen Sie den Wert auf 0, um Erinnerungsmails für diese Veranstaltung zu deaktivieren.</string>
   <string name="SYS_EVENT_REMINDER_DAYS_PREFERENCE">Standard-Erinnerungstage für neue Veranstaltungen</string>

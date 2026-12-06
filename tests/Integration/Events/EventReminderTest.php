@@ -417,18 +417,18 @@ class EventReminderTest extends DatabaseTestCase
     }
 
     /**
-     * @testdox A partially successful event keeps its claim to avoid duplicate mails
+     * @testdox A skipped recipient without an address does not stop other recipients
      */
-    public function testOneFailingRecipientDoesNotStopOthers(): void
+    public function testOneSkippedRecipientDoesNotStopOthers(): void
     {
         $fixture = $this->getFixture();
-        $eligibleRole = $fixture->createAndSaveRole('Reminder failures', self::ORG_ID);
-        $alice = $this->createUserWithEmail($fixture, 'failureAlice', 'failure-alice@example.local');
-        $bob = $fixture->createAndSaveUser('failureBob', 'no-address@example.local');
+        $eligibleRole = $fixture->createAndSaveRole('Reminder skips', self::ORG_ID);
+        $alice = $this->createUserWithEmail($fixture, 'skipAlice', 'skip-alice@example.local');
+        $bob = $fixture->createAndSaveUser('skipBob', 'no-address@example.local');
         $fixture->assignUserToRole($alice['usr_id'], $eligibleRole['rol_id']);
         $fixture->assignUserToRole($bob['usr_id'], $eligibleRole['rol_id']);
 
-        $event = $this->createEventWithReminder('Failure event', date('Y-m-d', strtotime(DATE_NOW . ' +3 days')));
+        $event = $this->createEventWithReminder('Skip event', date('Y-m-d', strtotime(DATE_NOW . ' +3 days')));
         $this->asAdministrator(function () use ($event, $eligibleRole) {
             (new RolesRights($this->getDatabase(), 'event_participation', $event['dat_id']))
                 ->addRoles([$eligibleRole['rol_id']]);
@@ -440,7 +440,8 @@ class EventReminderTest extends DatabaseTestCase
         try {
             $summary = $this->runService();
             $this->assertStringContainsString('Sent 1 reminder(s)', (string) $summary);
-            $this->assertStringContainsString('1 failed', (string) $summary);
+            $this->assertStringContainsString('1 skipped', (string) $summary);
+            $this->assertStringNotContainsString('failed', (string) $summary);
             $this->assertNotNull($this->eventReminderSentAt($event['dat_id']));
         } finally {
             if ($previousDisableEmailSending === null) {
@@ -452,9 +453,9 @@ class EventReminderTest extends DatabaseTestCase
     }
 
     /**
-     * @testdox An event with no deliverable mail releases its claim for a later retry
+     * @testdox An event with only skipped recipients is marked done without a retry lock
      */
-    public function testEventWithoutDeliverableMailReleasesClaim(): void
+    public function testEventWithoutDeliverableMailIsSkippedAndMarksTheDayDone(): void
     {
         $fixture = $this->getFixture();
         $eligibleRole = $fixture->createAndSaveRole('Reminder no addresses', self::ORG_ID);
@@ -473,6 +474,47 @@ class EventReminderTest extends DatabaseTestCase
         try {
             $summary = $this->runService();
             $this->assertStringContainsString('Sent 0 reminder(s)', (string) $summary);
+            $this->assertStringContainsString('1 skipped', (string) $summary);
+            $this->assertNotNull($this->eventReminderSentAt($event['dat_id']));
+            $this->assertFalse(EventReminderService::mayBeDue());
+        } finally {
+            if ($previousDisableEmailSending === null) {
+                unset($GLOBALS['gDisableEmailSending']);
+            } else {
+                $GLOBALS['gDisableEmailSending'] = $previousDisableEmailSending;
+            }
+        }
+    }
+
+    /**
+     * @testdox A total mail failure releases the event claim for the next run
+     */
+    public function testEventWithOnlyFailedMailReleasesClaim(): void
+    {
+        $fixture = $this->getFixture();
+        $eligibleRole = $fixture->createAndSaveRole('Reminder total failure', self::ORG_ID);
+        $alice = $this->createUserWithEmail($fixture, 'totalFailureAlice', 'total-failure-alice@example.local');
+        $fixture->assignUserToRole($alice['usr_id'], $eligibleRole['rol_id']);
+
+        $event = $this->createEventWithReminder('Total failure event', date('Y-m-d', strtotime(DATE_NOW . ' +3 days')));
+        $this->asAdministrator(function () use ($event, $eligibleRole) {
+            (new RolesRights($this->getDatabase(), 'event_participation', $event['dat_id']))
+                ->addRoles([$eligibleRole['rol_id']]);
+        });
+
+        // Removing the system-mail text makes sendSystemMail() return false without sending.
+        $this->getDatabase()->queryPrepared(
+            'DELETE FROM ' . TBL_TEXTS . ' WHERE txt_name = ? AND txt_org_id = ?',
+            ['SYSMAIL_EVENT_REMINDER', self::ORG_ID]
+        );
+
+        $previousDisableEmailSending = $GLOBALS['gDisableEmailSending'] ?? null;
+        $GLOBALS['gDisableEmailSending'] = true;
+
+        try {
+            $summary = $this->runService();
+            $this->assertStringContainsString('Sent 0 reminder(s)', (string) $summary);
+            $this->assertStringContainsString('1 failed', (string) $summary);
             $this->assertNull($this->eventReminderSentAt($event['dat_id']));
         } finally {
             if ($previousDisableEmailSending === null) {

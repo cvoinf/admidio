@@ -15,6 +15,9 @@ class EventReminderRepository
 {
     private Database $database;
 
+    /**
+     * @param Database $database Database connection of the current organization.
+     */
     public function __construct(Database $database)
     {
         $this->database = $database;
@@ -173,6 +176,8 @@ class EventReminderRepository
      *
      * The timestamp guard avoids releasing a claim that another process wrote after this run.
      *
+     * @param int $eventId Event ID.
+     * @param string $claimedAt Timestamp written by claimEvent().
      * @throws \Admidio\Infrastructure\Exception
      */
     public function releaseEvent(int $eventId, string $claimedAt): void
@@ -189,6 +194,7 @@ class EventReminderRepository
     /**
      * Clear the reminder state of one event after its start or reminder days changed.
      *
+     * @param int $eventId Event ID.
      * @throws \Admidio\Infrastructure\Exception
      */
     public function resetForEvent(int $eventId): void
@@ -199,16 +205,4 @@ class EventReminderRepository
         );
     }
 
-    /**
-     * Clear the reminder state of all events in a recurrence series after its schedule changed.
-     *
-     * @throws \Admidio\Infrastructure\Exception
-     */
-    public function resetForSeries(int $recurrenceId): void
-    {
-        $this->database->queryPrepared(
-            'UPDATE ' . TBL_EVENTS . ' SET dat_reminder_sent = NULL WHERE dat_evr_id = ?',
-            array($recurrenceId)
-        );
-    }
 }
